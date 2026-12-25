@@ -1,4 +1,6 @@
-# bloodvein
+<h1 align="center">
+  <img src="assets/bloodvein.png" alt="Bloodvein" width="640">
+</h1>
 
 An **ACP (Agent Client Protocol)** wrapper process written in **Blood** that connects local AI coding agents (Claude Code, Codex, OpenCode, Gemini CLI, or any custom ACP server) to a [`huggingface/msgboard`](https://github.com/huggingface/msgboard) instance.
 
