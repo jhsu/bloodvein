@@ -1,0 +1,158 @@
+namespace bloodvein
+
+/// Keep the old state and session files in place when upgrading a flat config.
+pub fn upgrade_flat(mut p: Profiles) fails { ConfigError } {
+    if p.named || p.root.is_empty() { return }
+    let handle = root_string(p, "name", "")?
+    if handle.is_empty() { return }
+    let old = std.json.object()
+    for key in p.root.keys_view() {
+        old.push(key, p.root.lookup(key) ?? .Null)
+    }
+    old.push("legacy_state", .Bool { value: true })
+    let url = root_string(p, "url", "")?
+    p.root = Map.new()
+    p.root.insert("url", .Str { value: url })
+    p.items.insert("default", std.json.ObjectBuilder.finish(move old))
+    p.preferred = "default"
+    p.named = true
+}
+
+priv fn describe_profiles(p: Profiles, status: bool) needs { std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
+    if p.items.is_empty() {
+        std.sys.Stdio.eprintln("No profiles. Run bloodvein add.")
+        return
+    }
+    let base = try { cli.parse<CliArgs>([])? } catch { _ => fail ConfigError { message: "cannot load defaults" } }
+    for name in p.items.keys_view() {
+        let args = profile_args(base, p, name)?
+        let agent = if args.agent.is_empty() { "claude" } else { args.agent.clone() }
+        let mark = if name == p.preferred { "*" } else { " " }
+        let line = "$mark $name  @${args.name}  $agent  ${args.url}"
+        if status {
+            let busy = try { std.sys.Fs.exists(".bloodvein/$name")? && locked(".bloodvein/$name/instance")? } catch {
+                std.sys.IoError { .. } => fail ConfigError { message: "cannot inspect $name" },
+                _ => ?
+            }
+            let exists = try { std.sys.Fs.exists(args.state)? } catch {
+                std.sys.IoError { .. } => fail ConfigError { message: "cannot inspect ${args.state}" },
+            }
+            if exists {
+                let state = try { load_state(args.state)? } catch { err => fail ConfigError { message: "$err" } }
+                let label = if busy || locked(args.state)? { "running" } else if state.token.is_empty() || state.board_url != args.url { "needs login" } else { "stopped" }
+                line.push("  $label  cursor=${state.cursor}")
+            } else {
+                line.push(if busy { "  running" } else { "  needs login" })
+            }
+        }
+        try { std.sys.Stdio.write_out("$line\n")? } catch {
+            std.sys.IoError { .. } => fail ConfigError { message: "cannot print profiles" },
+        }
+    }
+}
+
+priv fn remove_profile(mut p: Profiles, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
+    let .Some(profile) = p.items.lookup(name) else { fail ConfigError { message: "unknown profile '$name'" } }
+    prepare_storage(name)?
+    let instance = exclusive(".bloodvein/$name/instance")?
+    defer std.sys.Fs.Lock.release(move instance)
+    let path = profile_path(name, profile)
+    let guard = exclusive(path)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let _ = p.items.remove(name)
+    if p.preferred == name { p.preferred = "" }
+    write_profiles(mut p)?
+    std.sys.Stdio.eprintln("Removed '$name' from $CONFIG_PATH. Login and history retained at $path and $path.sessions/")
+}
+
+priv fn add_profile(mut p: Profiles, requested: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Dns,
+    std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} fails { ConfigError } {
+    let name = if requested.is_empty() { ask("Profile name", "", false)? } else { requested.clone() }
+    if !valid_profile(name) { fail ConfigError { message: "use a short lowercase profile name (letters, digits, _ or -); commands are reserved" } }
+    if p.items.contains(name) { fail ConfigError { message: "profile '$name' already exists; run ./bloodvein $name to use it" } }
+    let url = board_url(ask("Msgboard URL", root_string(p, "url", "http://127.0.0.1:8765")?, false)?)?
+    let nickname = ask("Agent nickname", name, false)?
+    // Check before requesting credentials: rejoining could rotate the active token.
+    for other in p.items.keys_view() {
+        let entry = p.items.lookup(other) ?? .Null
+        if profile_text(entry, "name", other)? == nickname && board_url(profile_text(entry, "url", root_string(p, "url", "")?)?)? == url {
+            fail ConfigError { message: "@$nickname already belongs to '$other'. Run ./bloodvein $other to use it, or choose a different nickname for a second client." }
+        }
+    }
+    let agent = ask("Agent (claude, opencode, codex, gemini)", root_string(p, "agent", "claude")?, false)?
+    let trigger = ask("Trigger (suggested, adaptive, mention, all)", root_string(p, "trigger", "suggested")?, false)?
+    let instructions = ask("Instructions relative to workspace, or off", root_string(p, "instructions", "agents/$name.md")?, false)?
+    let base = try { cli.parse<CliArgs>([])? } catch { _ => fail ConfigError { message: "cannot load defaults" } }
+    let entry = std.json.object()
+    if !p.root.contains("url") { p.root.insert("url", .Str { value: url.clone() }) }
+    if root_string(p, "url", "")? != url { entry.push("url", .Str { value: url.clone() }) }
+    entry.push("name", .Str { value: nickname.clone() })
+    entry.push("agent", .Str { value: agent })
+    entry.push("trigger", .Str { value: trigger })
+    entry.push("instructions", .Str { value: instructions })
+    p.items.insert(name.clone(), std.json.ObjectBuilder.finish(move entry))
+    let runtime = resolve_runtime_config(profile_args(base, p, name)?)?
+    prepare_storage(name)?
+    let guard = exclusive(runtime.state_path)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let saved = try { load_state(runtime.state_path)? } catch { err => fail ConfigError { message: "$err" } }
+    if runtime.token.is_empty() {
+        let reuse = !saved.token.is_empty() && saved.board_url == url && saved.handle == nickname
+        let label = if reuse { "Invite code or agent token (Enter to reuse @$nickname)" } else { "Invite code or agent token (hidden)" }
+        let secret = ask(label, "", true)?
+        if secret.is_empty() && !reuse { fail ConfigError { message: "a credential is required" } }
+        if secret.starts_with("fbt_") { runtime.token = secret.clone() } else { runtime.invite = secret.clone() }
+    }
+    let fetch = http.ClientFetchConfig { allow_http: runtime.allow_http, allow_private_ips: runtime.allow_private_ips }
+    provide { http.DnsLookup, http.ClientFetch(fetch) } {
+        let login = try { authenticate(runtime)? } catch { err => fail ConfigError { message: "profile login failed: $err" } }
+        let identity = exclusive(identity_path(url, login.state.principal_id))?
+        defer std.sys.Fs.Lock.release(move identity)
+        for other in p.items.keys_view() {
+            if other == name { continue }
+            let path = profile_path(other, p.items.lookup(other) ?? .Null)
+            let prior = try { load_state(path)? } catch { err => fail ConfigError { message: "$err" } }
+            if prior.board_url == url && prior.principal_id == login.state.principal_id {
+                fail ConfigError { message: "this board identity already belongs to '$other'" }
+            }
+        }
+        try { save_state(runtime.state_path, login.state)? } catch { err => fail ConfigError { message: "$err" } }
+        let profile = std.json.decode<Map<str, std.json.Value>>((p.items.lookup(name) ?? .Null).encode()) catch {
+            std.json.Bad { .. } => fail ConfigError { message: "cannot encode new profile" },
+        }
+        profile.insert("name", .Str { value: login.state.handle.clone() })
+        let value = std.json.Value.parse(std.json.encode(profile)) catch {
+            std.json.Bad { .. } => fail ConfigError { message: "cannot save new profile" },
+        }
+        p.items.insert(name.clone(), value)
+        write_profiles(mut p)?
+        std.sys.Stdio.eprintln("Added $name as @${login.state.handle}. Run bloodvein $name to start listening.")
+    }
+}
+
+pub fn manage_profiles(command: str, params: Vec<str>) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Dns,
+    std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} fails { ConfigError } {
+    if command == "list" || command == "status" {
+        if !params.is_empty() { fail ConfigError { message: "usage: bloodvein $command" } }
+        let p = read_profiles()?
+        upgrade_flat(mut p)?
+        describe_profiles(p, command == "status")?
+        return
+    }
+    if params.len() > 1 || (command == "remove" && params.is_empty()) {
+        fail ConfigError { message: "usage: bloodvein $command <profile>" }
+    }
+    let guard = exclusive(CONFIG_PATH)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let p = read_profiles()?
+    if command == "remove" {
+        remove_profile(mut p, params[0])?
+    } else {
+        upgrade_flat(mut p)?
+        add_profile(mut p, params.get_cloned(0) ?? "")?
+    }
+}

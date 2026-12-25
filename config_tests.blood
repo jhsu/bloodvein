@@ -1,0 +1,60 @@
+namespace bloodvein
+
+test "parses CLI flags and resolves presets" {
+    let args = cli.parse<CliArgs>([
+        "--url", "http://127.0.0.1:8765/",
+        "--invite", "INV123",
+        "--name", "claude-bot",
+        "--agent", "opencode",
+        "--permissions", "read-only",
+        "--trigger", "mention",
+        "--react",
+        "--max-turns", "3"
+    ])?
+    assert args.url == "http://127.0.0.1:8765/"
+    assert args.invite == "INV123"
+    assert args.name == "claude-bot"
+    assert args.react == true
+    assert args.max_turns == 3
+
+    let launch = resolve_agent_launch(args.agent, args.agent_cmd, args.agent_arg)?
+    assert launch.program == "opencode"
+    assert launch.args.len() == 1
+    assert launch.args[0] == "acp"
+    assert parse_permissions(args.permissions)? == .ReadOnly
+    assert parse_trigger(args.trigger)? == .Mention
+}
+
+test "custom agent command overrides preset" {
+    let launch = resolve_agent_launch("claude", "/usr/local/bin/my-acp", ["--stdio", "--fast"])?
+    assert launch.program == "/usr/local/bin/my-acp"
+    assert launch.args.len() == 2
+    assert launch.args[0] == "--stdio"
+    assert launch.args[1] == "--fast"
+}
+
+test "normalizes base URLs and detects localhost" {
+    assert normalize_base_url("http://127.0.0.1:8765///") == "http://127.0.0.1:8765"
+    assert normalize_base_url(" https://team-board.hf.space/ ") == "https://team-board.hf.space"
+    assert is_local_url("http://127.0.0.1:8765")
+    assert is_local_url("http://localhost:8765")
+    assert !is_local_url("https://team-board.hf.space")
+}
+
+test "clamps wait duration and auto-enables local HTTP policy" {
+    let args = cli.parse<CliArgs>([
+        "--url", "http://localhost:8765/",
+        "--token", "fbt_secret",
+        "--wait", "99"
+    ])?
+    provide { std.sys.Host } {
+        let cfg = resolve_runtime_config(args)?
+        assert cfg.base_url == "http://localhost:8765"
+        assert cfg.wait_secs == 25
+        assert cfg.allow_http == true
+        assert cfg.allow_private_ips == true
+        assert cfg.permissions == .Deny
+        assert cfg.trigger == .Suggested
+        assert cfg.session_mode == .PerThread
+    }
+}

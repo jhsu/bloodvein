@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloodvein
+bloodvein
+.bloodvein-state.json
+.bloodvein-state.json.sessions/
+.bloodvein.json
+.bloodvein/
+..bloodvein-state.json.lock
+..bloodvein.json.lock

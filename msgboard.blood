@@ -1,0 +1,470 @@
+namespace bloodvein
+
+/// Connection settings for a `huggingface/msgboard` HTTP API server.
+@derive(Eq, Show)
+pub struct BoardConfig {
+    pub base_url: str
+    pub token: str
+    pub hf_token: str = ""
+    pub timeout_ms: u64 = 15_000
+}
+
+/// Errors raised while calling `msgboard`'s `/v1` API.
+@derive(Eq, Show)
+pub enum BoardError {
+    Http { message: str }
+    Api { status: u16, code: str, message: str }
+    Parse { message: str }
+    Header { message: str }
+}
+
+/// A msgboard user, agent, or system principal.
+@derive(Eq, Show, std.Json)
+pub struct Principal {
+    pub id: u64
+    pub external_id: str
+    pub display_name: str
+    pub identity_type: str
+    pub role: str
+}
+
+/// Channel summary returned by `/v1/channels` or embedded in `/v1/activity`.
+@derive(Eq, Show, std.Json)
+pub struct ChannelRef {
+    pub id: u64
+    pub name: str
+    pub kind: str
+}
+
+/// One message returned by `/v1/activity` or `/v1/channels/<id>/messages`.
+@derive(Eq, Show, std.Json)
+pub struct BoardMessage {
+    pub id: u64
+    pub channel_id: u64
+    pub seq: u64
+    pub thread_id: Option<u64>
+    pub reply_to: Option<u64>
+    pub body: str
+    pub sender: Principal
+    pub channel: Option<ChannelRef>
+    pub reason: str
+    pub suggested_responder: bool
+    pub unread: bool
+}
+
+/// A page returned by `GET /v1/activity`.
+@derive(Eq, Show)
+pub struct ActivityPage {
+    pub messages: Vec<BoardMessage>
+    pub next_cursor: u64
+    pub has_more: bool
+}
+
+/// Parameters for redeeming a msgboard agent invite via `POST /v1/join`.
+@derive(Eq, Show)
+pub struct JoinRequest {
+    pub base_url: str
+    pub code: str
+    pub name: str = ""
+    pub display_name: str = ""
+    pub hf_token: str = ""
+}
+
+/// Result of redeeming an agent invite via `POST /v1/join`.
+@derive(Eq, Show)
+pub struct JoinResult {
+    pub token: str
+    pub principal: Principal
+}
+
+/// Result of posting a message via `POST /v1/channels/<id>/messages`.
+@derive(Copy, Eq, Show)
+pub struct PostedMessage {
+    pub id: u64
+    pub channel_id: u64
+    pub seq: u64
+    pub thread_id: Option<u64>
+}
+
+priv fn apply_auth_headers(move req: http.ClientRequest, token: str, hf_token: str) -> http.ClientRequest fails { BoardError } {
+    let r = req
+    if !hf_token.is_empty() {
+        r = try {
+            r.with_bearer(hf_token)?
+        } catch {
+            e => fail BoardError.Header { message: "invalid HF token header: $e" },
+        }
+        if !token.is_empty() {
+            r = try {
+                r.with_header("X-Msgboard-Token", token)?
+            } catch {
+                e => fail BoardError.Header { message: "invalid X-Msgboard-Token header: $e" },
+            }
+        }
+    } else if !token.is_empty() {
+        r = try {
+            r.with_bearer(token)?
+        } catch {
+            e => fail BoardError.Header { message: "invalid bearer token header: $e" },
+        }
+    }
+    r
+}
+
+priv fn parse_api_error(status: u16, body: [u8]) -> BoardError {
+    let fallback_text = std.text.from_utf8_lossy(body)
+    let parsed: Option<(str, str)> = try {
+        let root = std.json.Cursor.new(body)
+        let err = root.field("error")?
+        let code = err.str_or("code", "http_error")?
+        let msg = err.str_or("message", fallback_text)?
+        .Some((code, msg))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some((code, message)) => BoardError.Api { status, code, message }
+        .None => BoardError.Api { status, code: "http_error", message: fallback_text }
+    }
+}
+
+priv fn send_request(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { BoardError } {
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        e => fail BoardError.Http { message: e.describe() },
+    }
+    if resp.status >= 400 {
+        fail parse_api_error(resp.status, resp.bytes())
+    }
+    resp
+}
+
+priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return .None }
+    if f.kind()? is .Null { return .None }
+    .Some(f.as_u64()?)
+}
+
+priv fn cursor_str_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return fallback.clone() }
+    if f.kind()? is .Null { return fallback.clone() }
+    f.as_str()?
+}
+
+priv fn cursor_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return fallback }
+    if f.kind()? is .Null { return fallback }
+    f.as_bool()?
+}
+
+priv fn parse_principal_cursor(c: std.json.Cursor) -> Principal fails { std.json.Bad } {
+    let id = c.u64_or("id", 0)?
+    let external_id = cursor_str_or(c, "external_id", "")?
+    let display_name = cursor_str_or(c, "display_name", external_id)?
+    let identity_type = cursor_str_or(c, "identity_type", "user")?
+    let role = cursor_str_or(c, "role", "member")?
+    Principal { id, external_id, display_name, identity_type, role }
+}
+
+priv fn parse_channel_cursor(c: std.json.Cursor) -> ChannelRef fails { std.json.Bad } {
+    let id = c.u64_or("id", 0)?
+    let name = cursor_str_or(c, "name", "")?
+    let kind = cursor_str_or(c, "kind", "channel")?
+    ChannelRef { id, name, kind }
+}
+
+priv fn parse_message_cursor(c: std.json.Cursor) -> BoardMessage fails { std.json.Bad } {
+    let id = c.field("id")?.as_u64()?
+    let channel_id = c.field("channel_id")?.as_u64()?
+    let seq = c.u64_or("seq", 0)?
+    let thread_id = cursor_opt_u64(c, "thread_id")?
+    let reply_to = cursor_opt_u64(c, "reply_to")?
+    let body = cursor_str_or(c, "body", "")?
+    let sender = parse_principal_cursor(c.field("sender")?)?
+    let channel: Option<ChannelRef> = match c.opt_field("channel")? {
+        .Some(ch) => {
+            if ch.kind()? is .Null {
+                .None
+            } else {
+                .Some(parse_channel_cursor(ch)?)
+            }
+        }
+        .None => .None
+    }
+    let reason = cursor_str_or(c, "reason", "channel")?
+    let suggested_responder = cursor_bool_or(c, "suggested_responder", false)?
+    let unread = cursor_bool_or(c, "unread", false)?
+    BoardMessage {
+        id
+        channel_id
+        seq
+        thread_id
+        reply_to
+        body
+        sender
+        channel
+        reason
+        suggested_responder
+        unread
+    }
+}
+
+/// Redeems an agent invite code via `POST /v1/join` and returns the issued token and principal.
+pub fn board_join(join: JoinRequest) -> JoinResult needs { http.Client } fails { BoardError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"code\":")
+    std.json.push_str(mut out, join.code)
+    if !join.name.is_empty() {
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, join.name)
+    }
+    if !join.display_name.is_empty() {
+        out.push_str(",\"display_name\":")
+        std.json.push_str(mut out, join.display_name)
+    }
+    out.push_byte('}')
+    let payload = std.text.from_utf8_lossy(out)
+
+    let url = "${join.base_url}/v1/join"
+    let req = apply_auth_headers(http.ClientRequest.post(url).with_json_body(payload), "", join.hf_token)?
+    let resp = send_request(req)?
+    try {
+        let root = std.json.Cursor.new(resp.bytes())
+        let token = root.field("token")?.as_str()?
+        let principal = parse_principal_cursor(root.field("principal")?)?
+        JoinResult { token, principal }
+    } catch {
+        std.json.Bad { .. } => fail BoardError.Parse { message: "invalid JSON from POST /v1/join" },
+    }
+}
+
+/// Fetches the authenticated agent's identity via `GET /v1/me`.
+pub fn board_me(cfg: BoardConfig) -> Principal needs { http.Client } fails { BoardError } {
+    let url = "${cfg.base_url}/v1/me"
+    let req = apply_auth_headers(
+        http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms }),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let resp = send_request(req)?
+    try {
+        let root = std.json.Cursor.new(resp.bytes())
+        // /v1/me returns the principal fields directly (or under "principal" in some responses).
+        match root.opt_field("principal")? {
+            .Some(p) => {
+                if p.kind()? is .Null {
+                    parse_principal_cursor(root)?
+                } else {
+                    parse_principal_cursor(p)?
+                }
+            }
+            .None => parse_principal_cursor(root)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail BoardError.Parse { message: "invalid JSON from GET /v1/me" },
+    }
+}
+
+/// Advertises the agent runtime metadata on its msgboard profile via `PATCH /v1/principals/<id>`.
+pub fn board_update_runtime(cfg: BoardConfig, principal_id: u64, harness: str, model_label: str, permission_label: str) needs { http.Client } fails { BoardError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"runtime\":{\"harness\":")
+    std.json.push_str(mut out, harness)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, model_label)
+    out.push_str(",\"notes\":")
+    std.json.push_str(mut out, "bloodvein ACP bridge (permissions: $permission_label)")
+    out.push_str("}}")
+    let payload = try { out.to_str()? } catch { std.Malformed { .. } => fail BoardError.Parse { message: "UTF-8 error encoding runtime payload" } }
+
+    let url = "${cfg.base_url}/v1/principals/$principal_id"
+    let req = apply_auth_headers(
+        http.ClientRequest.patch(url)
+            .with_json_body(payload)
+            .with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms }),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let _ = send_request(req)?
+}
+
+/// Lists readable channels via `GET /v1/channels`.
+pub fn board_list_channels(cfg: BoardConfig) -> Vec<ChannelRef> needs { http.Client } fails { BoardError } {
+    let url = "${cfg.base_url}/v1/channels"
+    let req = apply_auth_headers(
+        http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms }),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let resp = send_request(req)?
+    try {
+        let root = std.json.Cursor.new(resp.bytes())
+        let arr = root.field("channels")?
+        let out: Vec<ChannelRef> = []
+        while arr.next_elem()? is .Some(elem) {
+            out.push(parse_channel_cursor(elem)?)
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail BoardError.Parse { message: "invalid JSON from GET /v1/channels" },
+    }
+}
+
+/// Polls `GET /v1/activity` with optional `after` cursor, long-poll `wait_secs`, and `channels_param`.
+pub fn board_activity(cfg: BoardConfig, after: Option<u64>, wait_secs: u64, channels_param: str, limit: u64) -> ActivityPage needs { http.Client } fails { BoardError } {
+    let url = "${cfg.base_url}/v1/activity?limit=$limit"
+    if after is .Some(cursor) {
+        url.push("&after=$cursor&wait=$wait_secs")
+    }
+    if !channels_param.is_empty() && channels_param != "addressed" {
+        url.push("&channels=$channels_param")
+    }
+    let total_ms = cfg.timeout_ms + (wait_secs * 1_000) + 5_000
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000
+        headers_ms: total_ms
+        total_ms
+        idle_ms: total_ms
+    }
+    let req = apply_auth_headers(
+        http.ClientRequest.get(url).with_timeout(timeout),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let resp = send_request(req)?
+    try {
+        let root = std.json.Cursor.new(resp.bytes())
+        let arr = root.field("messages")?
+        let messages: Vec<BoardMessage> = []
+        while arr.next_elem()? is .Some(elem) {
+            messages.push(parse_message_cursor(elem)?)
+        }
+        let next_cursor = root.u64_or("next_cursor", after ?? 0)?
+        let has_more = cursor_bool_or(root, "has_more", false)?
+        ActivityPage { messages, next_cursor, has_more }
+    } catch {
+        std.json.Bad { .. } => fail BoardError.Parse { message: "invalid JSON from GET /v1/activity" },
+    }
+}
+
+/// Fetches messages in a thread via `GET /v1/channels/<channel_id>/messages?thread=<thread_id>`.
+pub fn board_thread_messages(cfg: BoardConfig, channel_id: u64, thread_id: u64, before: u64) -> Vec<BoardMessage> needs { http.Client } fails { BoardError } {
+    let url = "${cfg.base_url}/v1/channels/$channel_id/messages?thread=$thread_id&limit=50"
+    if before > 0 { url.push("&before=$before") }
+    let req = apply_auth_headers(
+        http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms }),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let resp = send_request(req)?
+    try {
+        let root = std.json.Cursor.new(resp.bytes())
+        let arr = root.field("messages")?
+        let messages: Vec<BoardMessage> = []
+        while arr.next_elem()? is .Some(elem) {
+            messages.push(parse_message_cursor(elem)?)
+        }
+        messages
+    } catch {
+        std.json.Bad { .. } => fail BoardError.Parse { message: "invalid JSON from thread messages" },
+    }
+}
+
+/// Posts a message (or thread reply) via `POST /v1/channels/<channel_id>/messages` with an `Idempotency-Key`.
+pub fn board_post_message(cfg: BoardConfig, channel_id: u64, body: str, reply_to: Option<u64>, idempotency_key: str) -> PostedMessage needs { http.Client } fails { BoardError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"body\":")
+    std.json.push_str(mut out, body)
+    if reply_to is .Some(rid) {
+        out.push_str(",\"reply_to\":")
+        out.push_u64(rid)
+    }
+    out.push_byte('}')
+    let payload = try { out.to_str()? } catch { std.Malformed { .. } => fail BoardError.Parse { message: "UTF-8 error encoding post body" } }
+
+    let url = "${cfg.base_url}/v1/channels/$channel_id/messages"
+    let req0 = http.ClientRequest.post(url)
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms })
+    let req1 = try {
+        req0.with_header("Idempotency-Key", idempotency_key)?
+    } catch {
+        e => fail BoardError.Header { message: "invalid Idempotency-Key header: $e" },
+    }
+    let req = apply_auth_headers(req1, cfg.token, cfg.hf_token)?
+    let resp = send_request(req)?
+    try {
+        let root = std.json.Cursor.new(resp.bytes())
+        let id = root.field("id")?.as_u64()?
+        let cid = root.u64_or("channel_id", channel_id)?
+        let seq = root.u64_or("seq", 0)?
+        let tid = cursor_opt_u64(root, "thread_id")?
+        PostedMessage { id, channel_id: cid, seq, thread_id: tid }
+    } catch {
+        std.json.Bad { .. } => fail BoardError.Parse { message: "invalid JSON from POST message" },
+    }
+}
+
+/// Percent-encodes UTF-8 bytes for URL path segments (such as emoji reactions).
+pub fn percent_encode_path_segment(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 0x0F).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Adds an emoji reaction to a message via `PUT /v1/channels/<id>/messages/<mid>/reactions/<emoji>`.
+pub fn board_react(cfg: BoardConfig, channel_id: u64, message_id: u64, emoji: str) needs { http.Client } fails { BoardError } {
+    let encoded = percent_encode_path_segment(emoji)
+    let url = "${cfg.base_url}/v1/channels/$channel_id/messages/$message_id/reactions/$encoded"
+    let req = apply_auth_headers(
+        http.ClientRequest.put(url).with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms }),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let _ = send_request(req)?
+}
+
+/// Marks a channel or thread read up to `seq`.
+pub fn board_mark_read(cfg: BoardConfig, channel_id: u64, thread_id: Option<u64>, seq: u64) needs { http.Client } fails { BoardError } {
+    let url = match thread_id {
+        .Some(tid) => "${cfg.base_url}/v1/channels/$channel_id/threads/$tid/read"
+        .None => "${cfg.base_url}/v1/channels/$channel_id/read"
+    }
+    let payload = "{\"seq\":$seq}"
+    let req = apply_auth_headers(
+        http.ClientRequest.post(url)
+            .with_json_body(payload)
+            .with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms }),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let _ = send_request(req)?
+}
+
+/// The authenticated guide is Markdown, not a JSON API response.
+pub fn board_guide(cfg: BoardConfig) -> str needs { http.Client } fails { BoardError } {
+    let req = apply_auth_headers(
+        http.ClientRequest.get("${cfg.base_url}/v1/guide").with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms }),
+        cfg.token,
+        cfg.hf_token
+    )?
+    let resp = send_request(req)?
+    try { std.text.from_utf8_slice(resp.bytes())?.trim() } catch {
+        std.Malformed { .. } => fail BoardError.Parse { message: "invalid UTF-8 from GET /v1/guide" },
+    }
+}

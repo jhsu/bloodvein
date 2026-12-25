@@ -1,0 +1,138 @@
+namespace bloodvein
+
+test "profiles merge shared defaults, local values, explicit flags and scoped tokens" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("MSGBOARD_TOKEN", "global")
+        std.sys.Env.Test.set("MSGBOARD_HF_TOKEN", "global-hf")
+        std.sys.Env.Test.set("BLOODVEIN_TOKEN_ATLAS", "only-atlas")
+        std.sys.Env.Test.set("BLOODVEIN_HF_TOKEN_NOVA", "only-nova")
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.write_text(CONFIG_PATH, r#"{"url":"https://board.example","trigger":"adaptive","guide_refresh":30,"react":true,"default_profile":"nova","profiles":{"atlas":{"agent":"opencode","name":"atlas-dev","instructions":"agents/atlas.md"},"nova":{"url":"https://team.example","trigger":"mention","agent":"codex","react":false}}}"#)?
+        let clients = plan_clients(cli.parse<CliArgs>(["--all"])?, false)?
+        assert clients.len() == 2
+        assert clients[0].agent_name == "atlas-dev"
+        assert clients[0].state_path == ".bloodvein/atlas/state.json"
+        assert clients[0].trigger == .Adaptive
+        assert clients[0].react
+        assert clients[0].instructions == "agents/atlas.md"
+        assert clients[0].guide_refresh == 30
+        assert clients[0].token == "only-atlas"
+        assert clients[0].hf_token.is_empty()
+        assert clients[1].token.is_empty()
+        assert clients[1].hf_token == "only-nova"
+        assert clients[1].agent_name == "nova"
+        assert clients[1].base_url == "https://team.example"
+        assert clients[1].state_path == ".bloodvein/nova/state.json"
+        assert !clients[1].react
+        assert clients[1].trigger == .Mention
+        for client in clients {
+            let env = client.launch.env ?? []
+            assert env.len() == 1
+            assert env[0] == "PATH=/bin"
+        }
+        let selected = plan_clients(cli.parse<CliArgs>([])?, true)?
+        assert selected[0].profile == "nova"
+        let flags = cli.parse<CliArgs>(["--profile","atlas","--agent","claude","--trigger","all","--guide-refresh","0","--token","explicit"])?
+        let single = plan_clients(flags, false)?
+        assert single[0].token == "explicit"
+        assert single[0].trigger == .All
+        assert single[0].launch.label == "claude-code"
+        assert single[0].guide_refresh == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "interactive profile selection and single profile automatic selection" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let args = cli.parse<CliArgs>([])?
+        std.sys.write_text(CONFIG_PATH, r#"{"url":"https://board.example","profiles":{"atlas":{},"nova":{}}}"#)?
+        std.sys.Stdio.Capture.feed_text("nova\n")
+        assert plan_clients(args, true)?[0].profile == "nova"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.write_text(CONFIG_PATH, r#"{"url":"https://board.example","profiles":{"only":{}}}"#)?
+        assert plan_clients(args, true)?[0].profile == "only"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "upgrading a flat config preserves legacy state and the original defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Tty.Live } {
+        std.sys.write_text(CONFIG_PATH, r#"{"url":"https://board.example","name":"old","agent":"codex","trigger":"adaptive"}"#)?
+        let args = cli.parse<CliArgs>([])?
+        let old = plan_clients(args, true)?
+        assert old[0].state_path == ".bloodvein-state.json"
+        let p = read_profiles()?
+        upgrade_flat(mut p)?
+        p.items.insert("new", std.json.Value.parse(r#"{"agent":"gemini"}"#)?)
+        write_profiles(mut p)?
+        let after = plan_clients(args, true)?
+        assert after[0].profile == "default"
+        assert after[0].state_path == old[0].state_path
+        assert after[0].trigger == .Adaptive
+        assert after[0].agent_name == "old"
+        assert after[0].launch.label == "codex"
+        let both = plan_clients(cli.parse<CliArgs>(["--all"])?, false)?
+        assert both[1].state_path == ".bloodvein/new/state.json"
+        assert both[1].base_url == old[0].base_url
+    }
+}
+
+test "unsafe paths, reserved names, unknown profiles and shared credentials are rejected" {
+    for name in ["../other","/tmp","a/b","-x","", "list", "nova at home", "Atlas"] {
+        assert !valid_profile(name)
+    }
+    assert valid_profile("test-2_agent")
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Tty.Live } {
+        std.sys.write_text(CONFIG_PATH, r#"{"url":"https://example.org","profiles":{"nova":{}}}"#)?
+        let cases: Vec<Vec<str>> = [["--all","--invite","one"],["--all","--token","shared"],["--all","--state","same"],["--all","--profile","nova"],["--profile","missing"]]
+        for argv in cases {
+            let args = cli.parse<CliArgs>(argv)?
+            let result: Result<Vec<RuntimeConfig>, ConfigError> = try plan_clients(args, false)
+            assert result.is_err()
+        }
+    }
+}
+
+test "exclusive process lock releases on close; board identity lock is independent of profile" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodvein-lock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("instance")?
+        {
+            let guard = exclusive(path)?
+            defer std.sys.Fs.Lock.release(move guard)
+            assert locked(path)?
+        }
+        assert !locked(path)?
+        assert identity_path("https://example.org", 3) == identity_path("https://example.org/", 3)
+        assert identity_path("https://example.org", 3) != identity_path("https://example.org", 4)
+    }
+}
+
+test "listed legacy profile launches by default, handle or all without rewriting config" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null, std.sys.Tty.Live } {
+        let raw = r#"{"url":"http://127.0.0.1:8765","name":"bloodvein","agent":"opencode"}"#
+        std.sys.write_text(CONFIG_PATH, raw)?
+        let cases: Vec<Vec<str>> = [["--profile","default"], ["--profile","bloodvein"], ["--all"]]
+        for flags in cases {
+            let clients = plan_clients(cli.parse<CliArgs>(flags)?, false)?
+            assert clients.len() == 1
+            assert clients[0].profile == "default"
+            assert clients[0].agent_name == "bloodvein"
+            assert clients[0].state_path == ".bloodvein-state.json"
+            assert clients[0].launch.label == "opencode"
+        }
+        assert std.sys.Fs.read_text(CONFIG_PATH)? == raw
+    }
+}
+
+test "unique handle aliases respect exact profile names and reject ambiguous matches" {
+    provide { std.sys.Stdio.Null, std.sys.Tty.Live } {
+        let p = profiles_from(r#"{"profiles":{"first":{"name":"bot"},"second":{"name":"bot"},"third":{"name":"first"}}}"#)?
+        assert choose_profile(p, "first")? == "first"
+        let ambiguous: Result<str, ConfigError> = try choose_profile(p, "bot")
+        assert ambiguous.is_err()
+        let single = profiles_from(r#"{"profiles":{"default":{"name":"bloodvein"}}}"#)?
+        assert choose_profile(single, "bloodvein")? == "default"
+    }
+}

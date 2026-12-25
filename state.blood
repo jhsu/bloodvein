@@ -1,0 +1,101 @@
+namespace bloodvein
+
+/// Persistent bridge state stored on disk across restarts.
+@derive(Eq, Show, std.Json)
+pub struct BridgeState {
+    pub board_url: str = ""
+    pub token: str = ""
+    pub principal_id: u64 = 0
+    pub handle: str = ""
+    pub cursor: u64 = 0
+}
+
+/// Errors loading or saving bridge state.
+@derive(Eq, Show)
+pub enum StateError {
+    Io { message: str }
+    Corrupt { message: str }
+}
+
+/// Loads saved state from `path`, returning an empty `BridgeState` if the file does not exist.
+pub fn load_state(path: str) -> BridgeState needs { std.sys.Fs } fails { StateError } {
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail StateError.Io { message: "failed checking state file '$p'" },
+    }
+    if !present {
+        return BridgeState {}
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail StateError.Io { message: "failed reading state file '$p'" },
+        std.Malformed { .. } => fail StateError.Corrupt { message: "state file '$path' is not valid UTF-8" },
+    }
+    if text.trim().is_empty() {
+        return BridgeState {}
+    }
+    try {
+        std.json.decode<BridgeState>(text)?
+    } catch {
+        std.json.Bad { .. } => fail StateError.Corrupt { message: "state file '$path' contains invalid JSON" },
+    }
+}
+
+/// Atomically writes `state` as pretty JSON to `path`.
+pub fn save_state(path: str, state: BridgeState) needs { std.sys.Fs } fails { StateError } {
+    let encoded = std.json.encode<BridgeState>(state)
+    let out = std.bytes.Bytes.new()
+    out.push_str(encoded)
+    out.push_byte('\n')
+    try {
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        try { file.write_all(out)? } catch {
+            err => {
+                std.sys.AtomicFile.abort(move file)
+                fail err
+            },
+        }
+        std.sys.AtomicFile.commit(move file)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail StateError.Io { message: "failed saving state file '$p'" },
+    }
+}
+
+/// Keep session IDs separate from the cursor, which is rewritten for every message.
+/// Hash the namespace so launch arguments (which may contain secrets) never go on disk.
+pub fn session_directory(cfg: RuntimeConfig, principal_id: u64) -> str {
+    let scope: Vec<str> = [cfg.base_url.clone(), "$principal_id", cfg.cwd.clone(), cfg.launch.program.clone()]
+    for arg in cfg.launch.args { scope.push(arg.clone()) }
+    let digest = std.hash.blake3(std.json.encode<Vec<str>>(scope))
+    let bytes: Vec<u8> = []
+    for b in digest { bytes.push(b) }
+    std.path.join("${cfg.state_path}.sessions", std.text.to_hex(bytes))
+}
+
+/// Keys are generated internally: numeric channel:root pairs or "shared".
+priv fn session_path(dir: str, key: str) -> str {
+    std.path.join(dir, key.replace(":", "-"))
+}
+
+pub fn saved_session(dir: str, key: str) -> str needs { std.sys.Fs } fails { StateError } {
+    let path = session_path(dir, key)
+    try {
+        if !std.sys.Fs.exists(path)? { return "" }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail StateError.Io { message: "cannot read session mapping '$path'" },
+        std.Malformed { .. } => fail StateError.Corrupt { message: "invalid session mapping '$path'" },
+    }
+}
+
+pub fn save_session(dir: str, key: str, id: str) needs { std.sys.Fs } fails { StateError } {
+    let path = session_path(dir, key)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, id)?
+    } catch {
+        std.sys.IoError { .. } => fail StateError.Io { message: "cannot save session mapping '$path'" },
+    }
+}

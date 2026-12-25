@@ -1,0 +1,133 @@
+namespace bloodvein
+
+pub const CONFIG_PATH: str = ".bloodvein.json"
+
+/// Only non-secret settings are persisted here. Credentials belong to BridgeState.
+@derive(Eq, std.Json)
+pub struct LocalConfig {
+    pub url: str
+    pub name: str
+    pub agent: str = "claude"
+    pub trigger: str = "suggested"
+    pub guide_mode: str = "filtered"
+    pub guide_refresh: u64 = 3600
+    pub instructions: str = "BLOODVEIN.md"
+}
+
+pub fn board_url(input: str) -> str fails { ConfigError } {
+    let url = normalize_base_url(input)
+    let parsed = try { std.url.parse(url)? } catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid msgboard URL" },
+    }
+    if (!url.starts_with("https://") && !url.starts_with("http://")) || parsed.host.is_empty()
+        || !parsed.userinfo.is_empty() || parsed.query.is_some() || parsed.fragment.is_some() {
+        fail ConfigError { message: "use a plain HTTP(S) board URL without credentials, query or fragment" }
+    }
+    url
+}
+
+/// Read only settings that weren't supplied by the caller. An overridden field
+/// can be absent or invalid without blocking this invocation.
+pub fn apply_local_config(mut args: CliArgs, env_url: str) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    let need_url = args.url.trim().is_empty() && env_url.is_empty()
+    let need_name = args.name.trim().is_empty()
+    let need_agent = args.agent.trim().is_empty() && args.agent_cmd.trim().is_empty()
+    if !need_url && !need_name && !need_agent { return true }
+    try {
+        if !std.sys.Fs.exists(CONFIG_PATH)? { return false }
+        let text = std.sys.Fs.read_text(CONFIG_PATH)?
+        let cfg = std.json.Cursor.new(text)
+        if need_url { args.url = board_url(cfg.field("url")?.as_str()?)? }
+        if need_name {
+            args.name = cfg.field("name")?.as_str()?.trim()
+            if args.name.is_empty() { fail ConfigError { message: "$CONFIG_PATH needs a nonempty name" } }
+        }
+        if need_agent {
+            if cfg.opt_field("agent")? is .Some(agent) { args.agent = agent.as_str()? }
+        }
+        if args.trigger.is_empty() {
+            if cfg.opt_field("trigger")? is .Some(trigger) { args.trigger = trigger.as_str()? }
+        }
+        if args.guide_mode.is_empty() {
+            if cfg.opt_field("guide_mode")? is .Some(mode) { args.guide_mode = mode.as_str()? }
+        }
+        if args.instructions.is_empty() {
+            if cfg.opt_field("instructions")? is .Some(path) { args.instructions = path.as_str()? }
+        }
+        if args.guide_refresh.is_empty() {
+            if cfg.opt_field("guide_refresh")? is .Some(interval) { args.guide_refresh = "${interval.as_u64()?}" }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot read $CONFIG_PATH" },
+        std.Malformed { .. } | std.json.Bad { .. } => fail ConfigError { message: "invalid $CONFIG_PATH; check JSON fields and types" },
+        _ => ?
+    }
+}
+
+pub fn save_local_config(cfg: LocalConfig) needs { std.sys.Fs } fails { ConfigError } {
+    let _ = board_url(cfg.url)?
+    let text = std.json.encode<LocalConfig>(cfg)
+    let pretty = std.json.format_pretty(text) ?? text
+    try {
+        if std.sys.Fs.exists(CONFIG_PATH)? { fail ConfigError { message: "$CONFIG_PATH already exists; leaving it unchanged" } }
+        std.sys.Fs.write_atomic(CONFIG_PATH, "$pretty\n")?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot write $CONFIG_PATH" },
+        _ => ?
+    }
+}
+
+pub fn ask(label: str, fallback: str, hidden: bool) -> str needs { std.sys.Stdio, std.sys.Tty } fails { ConfigError } {
+    let prompt = if fallback.is_empty() { "$label: " } else { "$label [$fallback]: " }
+    try {
+        let buf = std.bytes.Bytes.new()
+        defer buf.zeroize()
+        if hidden && std.sys.Stdio.is_tty(0) {
+            buf = std.sys.Tty.prompt_no_echo(prompt, 4096)?
+        } else {
+            std.sys.Stdio.write_err_bytes(prompt)?
+            loop {
+                if std.sys.Stdio.read_in_max(mut buf, 1)? == 0 {
+                    if buf.is_empty() { fail ConfigError { message: "setup cancelled (end of input)" } }
+                    break
+                }
+                if buf.view_of()[buf.len() - 1] == '\n' { break }
+                if buf.len() > 4096 { fail ConfigError { message: "setup response too long" } }
+            }
+        }
+        let answer = buf.to_str()?.trim()
+        if answer.is_empty() { fallback.clone() } else { answer }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail ConfigError { message: "setup cancelled or input unreadable" },
+        _ => ?
+    }
+}
+
+/// Returns true only for first-run setup. Defer saving until the board confirms the account.
+pub fn prepare_config(mut args: CliArgs, no_args: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { ConfigError } {
+    let env_url = (std.sys.Env.var("MSGBOARD_URL") ?? "").trim()
+    if apply_local_config(mut args, env_url)? || !no_args { return false }
+
+    let state = try { load_state(args.state)? } catch {
+        err => fail ConfigError { message: "cannot load previous login: $err" },
+    }
+    let default_url = if !env_url.is_empty() { env_url.clone() } else if !state.board_url.is_empty() {
+        state.board_url.clone()
+    } else { "http://127.0.0.1:8765" }
+    std.sys.Stdio.eprintln("Bloodvein setup — press Enter to accept a default.")
+    args.url = board_url(ask("Msgboard URL", default_url, false)?)?
+    let saved = state.board_url == args.url && !state.token.is_empty()
+    if !(std.sys.Env.var("MSGBOARD_TOKEN") ?? "").trim().is_empty() {
+        std.sys.Stdio.eprintln("Using MSGBOARD_TOKEN. The board supplies your nickname.")
+    } else if saved {
+        std.sys.Stdio.eprintln("Using saved login @${state.handle}.")
+    } else {
+        args.name = ask("Agent nickname", "bloodvein", false)?
+        let secret = ask("Invite code or agent token (hidden)", "", true)?
+        if secret.is_empty() { fail ConfigError { message: "an invite code or agent token is required" } }
+        if secret.starts_with("fbt_") { args.token = secret.clone() } else { args.invite = secret.clone() }
+    }
+    args.agent = ask("Agent (claude, codex, opencode, gemini)", "claude", false)?
+    true
+}

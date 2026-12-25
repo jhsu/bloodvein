@@ -1,0 +1,516 @@
+namespace bloodvein
+
+/// Errors raised by the bridge orchestrator.
+@derive(Eq, Show)
+pub enum BridgeError {
+    Cancelled
+    Config { message: str }
+    Board { err: BoardError }
+    Acp { err: AcpError }
+    State { err: StateError }
+}
+
+/// Returns `true` when the bridge should wake up the ACP agent for `msg`.
+pub fn should_respond(msg: BoardMessage, self_id: u64, policy: TriggerPolicy) -> bool {
+    if msg.sender.id == self_id {
+        return false
+    }
+    if msg.sender.identity_type == "agent" {
+        if msg.reason == "mention" || msg.reason == "dm" { return true }
+        return msg.reason == "reply" && msg.thread_id.is_some()
+            && (policy == .Adaptive || policy == .All || (policy == .Suggested && msg.suggested_responder))
+    }
+    if msg.sender.identity_type != "user" { return false }
+    match policy {
+        .Suggested => msg.suggested_responder || msg.reason == "mention" || msg.reason == "dm"
+        .Adaptive => msg.reason == "mention" || msg.reason == "dm"
+            || (msg.reason == "reply" && msg.thread_id.is_some() && msg.sender.identity_type == "user")
+        .Mention => msg.reason == "mention" || msg.reason == "dm"
+        .All => true
+    }
+}
+
+/// Computes the msgboard thread root ID for a message (its `thread_id`, or its own `id`).
+pub fn thread_root_id(msg: BoardMessage) -> u64 {
+    msg.thread_id ?? msg.id
+}
+
+/// Computes the ACP session routing key for `msg` under `mode`.
+pub fn session_key_for(mode: SessionMode, msg: BoardMessage) -> str {
+    match mode {
+        .PerThread => "${msg.channel_id}:${thread_root_id(msg)}"
+        .Shared => "shared"
+    }
+}
+
+/// Deterministic idempotency key for a reply to `msg_id` by `self_id`.
+pub fn reply_idempotency_key(self_id: u64, msg_id: u64) -> str {
+    "bloodvein-$self_id-$msg_id"
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves `--channels` (`joined`, `addressed`, or comma-separated IDs/names) into the `/v1/activity` `channels` query parameter.
+pub fn resolve_channels_param(cfg: BoardConfig, raw: str) -> str needs { http.Client } fails { BoardError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "joined" {
+        return "joined"
+    }
+    if trimmed == "addressed" {
+        return "addressed"
+    }
+    let parts = trimmed.split(",")
+    let needs_lookup = false
+    for p in parts {
+        let item = p.trim()
+        if !item.is_empty() && !is_all_digits(item) {
+            needs_lookup = true
+        }
+    }
+    if !needs_lookup {
+        let cleaned: Vec<str> = []
+        for p in parts {
+            let item = p.trim()
+            if !item.is_empty() {
+                cleaned.push(item)
+            }
+        }
+        return std.text.join(cleaned, ",")
+    }
+    let channels = board_list_channels(cfg)?
+    let resolved: Vec<str> = []
+    for p in parts {
+        let raw_item = p.trim()
+        if raw_item.is_empty() {
+            continue
+        }
+        let item = if raw_item.starts_with("#") { raw_item[1..].clone() } else { raw_item }
+        if is_all_digits(item) {
+            resolved.push(item)
+            continue
+        }
+        let found = for ch in channels {
+            if ch.name == item {
+                resolved.push("${ch.id}")
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail BoardError.Api { status: 404, code: "channel_not_found", message: "channel '$item' not found or not readable" }
+        }
+    }
+    std.text.join(resolved, ",")
+}
+
+/// Live in-memory state of a running bridge.
+pub struct BridgeRunner {
+    pub runtime: RuntimeConfig
+    pub board: BoardConfig
+    pub state: BridgeState
+    pub channels_param: str
+    pub session_dir: str
+    pub sessions: Map<str, str>
+    pub restart_pending: bool = false
+    pub participation: Map<str, u64> = Map.new()
+    pub initialized: Set<str> = Set.new()
+    pub role: RoleCache = RoleCache {}
+    pub guide: GuideCache = GuideCache {}
+}
+
+pub struct Login {
+    pub state: BridgeState
+    pub board: BoardConfig
+}
+
+/// Redeem invites exactly once and verify the resulting identity.
+pub fn authenticate(runtime: RuntimeConfig) -> Login needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { BridgeError } {
+    let state = try { load_state(runtime.state_path)? } catch { err => fail BridgeError.State { err } }
+
+    // Discard stale saved token/cursor if pointing at a different board URL.
+    if !state.board_url.is_empty() && state.board_url != runtime.base_url {
+        state = BridgeState { board_url: runtime.base_url.clone() }
+    } else if state.board_url.is_empty() {
+        state.board_url = runtime.base_url.clone()
+    }
+
+    let token = if !runtime.token.is_empty() {
+        runtime.token.clone()
+    } else if runtime.invite.is_empty() && !state.token.is_empty() {
+        state.token.clone()
+    } else if !runtime.invite.is_empty() {
+        let joined = try {
+            board_join(JoinRequest {
+                base_url: runtime.base_url.clone()
+                code: runtime.invite.clone()
+                name: runtime.agent_name.clone()
+                display_name: runtime.display_name.clone()
+                hf_token: runtime.hf_token.clone()
+            })?
+        } catch {
+            err => fail BridgeError.Board { err },
+        }
+        state.cursor = 0
+        state.token = joined.token.clone()
+        state.principal_id = joined.principal.id
+        state.handle = joined.principal.external_id.clone()
+        try { save_state(runtime.state_path, state)? } catch { err => fail BridgeError.State { err } }
+        std.sys.Stdio.eprintln("[bloodvein] joined ${runtime.base_url} as @${state.handle} (id=${state.principal_id})")
+        joined.token
+    } else {
+        fail BridgeError.Config {
+            message: "no credentials: supply --token, a scoped token environment variable, or --invite with a nickname"
+        }
+    }
+
+    let board = BoardConfig {
+        base_url: runtime.base_url.clone()
+        token: token.clone()
+        hf_token: runtime.hf_token.clone()
+    }
+    let me = try { board_me(board)? } catch { err => fail BridgeError.Board { err } }
+    if state.principal_id != me.id { state.cursor = 0 }
+    state.token = token
+    state.principal_id = me.id
+    state.handle = if !me.external_id.is_empty() { me.external_id.clone() } else { me.display_name.clone() }
+
+    Login { state, board }
+}
+
+pub fn init_bridge(runtime: RuntimeConfig, login: Login) -> BridgeRunner needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { BridgeError } {
+    let state = login.state.clone()
+    let board = login.board.clone()
+    // Best-effort runtime metadata update on the agent's profile.
+    let perm_label = match runtime.permissions {
+        .Deny => "deny"
+        .ReadOnly => "read-only"
+        .Allow => "allow"
+    }
+    let rt_res: Result<(), BoardError> = try board_update_runtime(board, state.principal_id, "bloodvein (acp)", runtime.launch.label, perm_label)
+    if rt_res is .Err(err) && runtime.verbose {
+        std.sys.Stdio.eprintln("[bloodvein] runtime metadata update skipped: $err")
+    }
+
+    let channels_param = try {
+        resolve_channels_param(board, runtime.channels)?
+    } catch {
+        err => fail BridgeError.Board { err },
+    }
+
+    // Bootstrap cursor to "now" on first start so old board history is not replayed.
+    if state.cursor == 0 {
+        let page = try {
+            board_activity(board, .None, 0, channels_param, 1)?
+        } catch {
+            err => fail BridgeError.Board { err },
+        }
+        state.cursor = page.next_cursor
+    }
+
+    try { save_state(runtime.state_path, state)? } catch { err => fail BridgeError.State { err } }
+    std.sys.Stdio.eprintln("[bloodvein] ready as @${state.handle} (id=${state.principal_id}, cursor=${state.cursor}, channels=$channels_param)")
+
+    BridgeRunner {
+        runtime: runtime.clone()
+        board
+        state
+        channels_param
+        session_dir: session_directory(runtime, login.state.principal_id)
+        sessions: Map.new()
+    }
+}
+
+/// A live session belongs to one ACP process. Its durable ID survives process replacement.
+pub fn route_session(mut runner: BridgeRunner, key: str) -> str needs { AgentBackend, std.sys.Fs } fails { BridgeError } {
+    if runner.sessions.lookup(key) is .Some(active) { return active }
+    let previous = try { saved_session(runner.session_dir, key)? } catch {
+        err => fail BridgeError.State { err },
+    }
+    let sid = try { AgentBackend.open_session(runner.runtime.cwd, previous)? } catch {
+        err => fail BridgeError.Acp { err },
+    }
+    if sid.is_empty() {
+        fail BridgeError.Acp { err: AcpError.Protocol { message: "ACP returned an empty session ID" } }
+    }
+    if sid != previous {
+        try { save_session(runner.session_dir, key, sid)? } catch {
+            err => fail BridgeError.State { err },
+        }
+    }
+    runner.sessions.insert(key.clone(), sid.clone())
+    sid
+}
+
+priv fn inaccessible(err: BoardError) -> bool {
+    match err {
+        .Api { status, .. } => status == 403 || status == 404
+        _ => false
+    }
+}
+
+/// The board also reports manually followed threads as "reply". Verify that this
+/// identity actually posted before the incoming message, independently of ACP routing.
+priv fn participated(mut runner: BridgeRunner, msg: BoardMessage, recent: Vec<BoardMessage>) -> bool needs { http.Client } fails { BridgeError } {
+    let key = session_key_for(.PerThread, msg)
+    if runner.participation.lookup(key) is .Some(id) {
+        if id < msg.id { return true }
+    }
+    let root = thread_root_id(msg)
+    let before = msg.seq
+    let page = recent.clone()
+    loop {
+        let earliest = before
+        for prior in page {
+            if prior.channel_id != msg.channel_id || thread_root_id(prior) != root || prior.id >= msg.id { continue }
+            if prior.sender.id == runner.state.principal_id {
+                runner.participation.insert(key.clone(), prior.id)
+                return true
+            }
+            if prior.seq > 0 && prior.seq < earliest { earliest = prior.seq }
+        }
+        if page.len() < 50 || earliest == before { return false }
+        before = earliest
+        page = try { board_thread_messages(runner.board, msg.channel_id, root, before)? } catch {
+            err => {
+                if inaccessible(err) { return false }
+                fail BridgeError.Board { err }
+            },
+        }
+    }
+}
+
+/// An optional turn must opt in to publishing. Ignore prose, SKIP, or malformed output.
+pub fn optional_reply(raw: str) -> str {
+    let text = raw.trim()
+    if text.starts_with("REPLY\n") { return text[6..].trim() }
+    if text.starts_with("REPLY\r\n") { return text[7..].trim() }
+    ""
+}
+
+pub fn publishable_reply(raw: str, mode: ReplyMode) -> str {
+    let text = if mode == .Direct { raw.trim() } else { optional_reply(raw) }
+    if text == "NO_REPLY" { return "" }
+    text
+}
+
+/// Scope loop protection to the current discussion, independent of ACP session mode.
+pub fn latest_human(msg: BoardMessage, history: Vec<BoardMessage>) -> u64 {
+    let human: u64 = 0
+    for prior in history {
+        if prior.channel_id == msg.channel_id && thread_root_id(prior) == thread_root_id(msg)
+            && prior.id < msg.id && prior.sender.identity_type == "user" {
+            human = std.num.max(human, prior.id)
+        }
+    }
+    human
+}
+
+/// Count the incoming agent message too. A stale queued event must not
+/// generate a second response after we have already posted past it.
+pub fn allow_handoff(msg: BoardMessage, last_post: u64, history: Vec<BoardMessage>) -> bool {
+    if last_post >= msg.id { return false }
+    if msg.thread_id.is_none() { return true }
+    let human = latest_human(msg, history)
+    let count: u64 = 1
+    let saw_root = false
+    for prior in history {
+        if prior.channel_id != msg.channel_id || thread_root_id(prior) != thread_root_id(msg) || prior.id >= msg.id { continue }
+        if prior.id == thread_root_id(msg) { saw_root = true }
+        if prior.id > human && prior.sender.identity_type == "agent" { count += 1 }
+    }
+    (human > 0 || saw_root) && count < 8
+}
+
+pub fn repeats_answer(msg: BoardMessage, history: Vec<BoardMessage>, reply: str) -> bool {
+    let human = latest_human(msg, history)
+    let answer = std.text.ascii_lower_str(reply.trim())
+    if answer == std.text.ascii_lower_str(msg.body.trim()) { return true }
+    for prior in history {
+        if prior.channel_id == msg.channel_id && thread_root_id(prior) == thread_root_id(msg)
+            && prior.id > human && prior.id < msg.id && prior.sender.identity_type == "agent"
+            && answer == std.text.ascii_lower_str(prior.body.trim()) { return true }
+    }
+    false
+}
+
+/// Processes a single incoming message; returns `true` if the agent was invoked and replied.
+pub fn handle_message(mut runner: BridgeRunner, msg: BoardMessage) -> bool needs { http.Client, AgentBackend, std.sys.Fs, std.sys.Stdio } fails { BridgeError } {
+    if !should_respond(msg, runner.state.principal_id, runner.runtime.trigger) {
+        if runner.runtime.verbose {
+            std.sys.Stdio.eprintln("[bloodvein] skipping msg #${msg.id} (reason=${msg.reason}, suggested=${msg.suggested_responder})")
+        }
+        return false
+    }
+
+    let optional = msg.sender.identity_type == "user" && runner.runtime.trigger == .Adaptive && msg.reason == "reply"
+    let mode: ReplyMode = if optional { .Optional } else if msg.sender.identity_type == "agent" {
+        .AgentFollowup
+    } else { .Direct }
+    let key = session_key_for(runner.runtime.session_mode, msg)
+    let is_new_session = !runner.initialized.contains(key)
+    let history: Vec<BoardMessage> = if (is_new_session || mode != .Direct) && msg.thread_id is .Some(tid) {
+        try {
+            board_thread_messages(runner.board, msg.channel_id, tid, msg.seq)?
+        } catch {
+            err => {
+                if mode != .Direct && inaccessible(err) { return false }
+                if mode != .Direct { fail BridgeError.Board { err } }
+                []
+            }
+        }
+    } else {
+        []
+    }
+    if mode == .AgentFollowup {
+        let last_post = runner.participation.lookup(session_key_for(.PerThread, msg)) ?? 0
+        if !allow_handoff(msg, last_post, history) {
+            if runner.runtime.verbose { std.sys.Stdio.eprintln("[bloodvein] skipping agent msg #${msg.id}: stale event, incomplete history or agent turn limit") }
+            return false
+        }
+    }
+    if msg.reason == "reply" && mode != .Direct && !participated(mut runner, msg, history)? { return false }
+
+    if mode == .Direct && runner.runtime.react && !runner.runtime.dry_run {
+        let react_res: Result<(), BoardError> = try board_react(runner.board, msg.channel_id, msg.id, "👀")
+        if react_res is .Err(err) && runner.runtime.verbose {
+            std.sys.Stdio.eprintln("[bloodvein] reaction skipped on msg #${msg.id}: $err")
+        }
+    }
+
+    let session_id = route_session(mut runner, key)?
+    let brief = channel_brief(runner.runtime.brief_dir, msg.channel_id)
+    refresh_role(mut runner.role, runner.runtime.cwd, runner.runtime.instructions)
+    let prompt = agent_context(runner.runtime, runner.state.handle, runner.role, key, is_new_session, mode)
+    prompt.push(prompt_context(runner.guide, key, brief))
+    prompt.push(format_incoming_prompt(msg, history, runner.state.handle))
+    if runner.runtime.verbose {
+        std.sys.Stdio.eprintln("[bloodvein] prompting ACP session $session_id for msg #${msg.id} (ch=${msg.channel_id})")
+    }
+
+    if std.tasks.scope_cancelled() { fail BridgeError.Cancelled }
+    let reply_raw = try {
+        AgentBackend.send_prompt(session_id, prompt)?
+    } catch {
+        err => fail BridgeError.Acp { err },
+    }
+    if std.tasks.scope_cancelled() { fail BridgeError.Cancelled }
+    let _ = runner.initialized.insert(key.clone())
+    let _ = runner.role.delivered.insert(key.clone())
+    let _ = runner.guide.delivered.insert(key.clone())
+    let reply = publishable_reply(reply_raw, mode)
+    if reply.is_empty() || (mode == .AgentFollowup && repeats_answer(msg, history, reply)) {
+        if runner.runtime.verbose {
+            std.sys.Stdio.eprintln("[bloodvein] no publishable reply for msg #${msg.id}; nothing posted")
+        }
+        return false
+    }
+
+    if runner.runtime.dry_run {
+        std.sys.Stdio.eprintln("[bloodvein dry-run] would reply to msg #${msg.id} in ch #${msg.channel_id}: $reply")
+        return true
+    }
+
+    let idem_key = reply_idempotency_key(runner.state.principal_id, msg.id)
+    let posted = try {
+        board_post_message(runner.board, msg.channel_id, reply, .Some(msg.id), idem_key)?
+    } catch {
+        err => fail BridgeError.Board { err },
+    }
+    runner.participation.insert(session_key_for(.PerThread, msg), posted.id)
+    std.sys.Stdio.eprintln("[bloodvein @${runner.state.handle}] posted reply #${posted.id} to msg #${msg.id} in ch #${msg.channel_id}")
+
+    // Best-effort mark read so unread badges stay clean.
+    let read_res: Result<(), BoardError> = try board_mark_read(runner.board, msg.channel_id, msg.thread_id, msg.seq)
+    if read_res is .Err(err) && runner.runtime.verbose {
+        std.sys.Stdio.eprintln("[bloodvein] mark_read skipped on ch #${msg.channel_id}: $err")
+    }
+    true
+}
+
+/// Runs one `/v1/activity` poll cycle, handling every returned message and persisting cursor progress.
+pub fn poll_once(mut runner: BridgeRunner) -> u64 needs { http.Client, AgentBackend, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { BridgeError } {
+    if runner.restart_pending {
+        try { AgentBackend.restart()? } catch { err => fail BridgeError.Acp { err } }
+        runner.sessions = Map.new()
+        runner.initialized = Set.new()
+        runner.role.delivered = Set.new()
+        runner.guide.delivered = Set.new()
+        runner.restart_pending = false
+    }
+    refresh_guide(mut runner.guide, runner.board, runner.runtime.guide_refresh, std.sys.Clock.now() / 1_000_000_000, runner.runtime.guide_mode, runner.session_dir)
+    if std.tasks.scope_cancelled() { return 0 }
+    let page = try {
+        board_activity(runner.board, .Some(runner.state.cursor), runner.runtime.wait_secs, runner.channels_param, 50)?
+    } catch {
+        err => fail BridgeError.Board { err },
+    }
+
+    reload_trigger(mut runner.runtime)
+    let replied: u64 = 0
+    for msg in page.messages {
+        if std.tasks.scope_cancelled() { return replied }
+        let did_reply = handle_message(mut runner, msg)?
+        if did_reply {
+            replied += 1
+        }
+        if msg.id > runner.state.cursor {
+            runner.state.cursor = msg.id
+            try { save_state(runner.runtime.state_path, runner.state)? } catch { err => fail BridgeError.State { err } }
+        }
+    }
+
+    if page.next_cursor > runner.state.cursor {
+        runner.state.cursor = page.next_cursor
+        try { save_state(runner.runtime.state_path, runner.state)? } catch { err => fail BridgeError.State { err } }
+    }
+    replied
+}
+
+/// Runs the continuous poll loop until interrupted by SIGINT/SIGTERM or `max_turns` is reached.
+pub fn run_loop(mut runner: BridgeRunner) needs { http.Client, AgentBackend, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { BridgeError } {
+    let turns: u64 = 0
+    let backoff_ms: u64 = 1_000
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        if runner.runtime.max_turns > 0 && turns >= runner.runtime.max_turns {
+            break
+        }
+
+        let res: Result<u64, BridgeError> = try poll_once(mut runner)
+        if std.tasks.scope_cancelled() { break }
+        match res {
+            .Ok(_) => {
+                backoff_ms = 1_000
+                turns += 1
+            }
+            .Err(BridgeError.Board { err: BoardError.Api { status: 401, message, .. } }) => {
+                fail BridgeError.Board { err: BoardError.Api { status: 401, code: "unauthorized", message } }
+            }
+            .Err(err) => {
+                if err is BridgeError.Acp { err: cause } {
+                    match cause {
+                        .Closed { .. } | .Timeout { .. } | .Io { .. } => runner.restart_pending = true
+                        _ => ()
+                    }
+                }
+                std.sys.Stdio.eprintln("[bloodvein @${runner.state.handle}] transient error: $err; retrying in ${backoff_ms}ms")
+                try { std.tasks.sleep(std.time.Duration { ns: (backoff_ms * 1_000_000).to_i64() })? } catch {
+                    std.tasks.Cancelled { .. } => break,
+                }
+                backoff_ms = if backoff_ms < 16_000 { backoff_ms * 2 } else { 30_000 }
+                turns += 1
+            }
+        }
+    }
+}
+

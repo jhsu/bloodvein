@@ -1,0 +1,184 @@
+namespace bloodvein
+
+/// Keep unrecognized settings intact when adding and removing profiles.
+pub struct Profiles {
+    pub root: Map<str, std.json.Value> = Map.new()
+    pub items: Map<str, std.json.Value> = Map.new()
+    pub preferred: str = ""
+    pub named: bool = false
+}
+
+pub fn valid_profile(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name == "add" || name == "list" || name == "status" || name == "remove" { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_' && c != '-' { return false }
+    }
+    !name.starts_with("-")
+}
+
+pub fn profile_text(obj: std.json.Value, key: str, fallback: str) -> str fails { ConfigError } {
+    let .Some(value) = obj.get_view(key) else { return fallback.clone() }
+    let .Some(text) = value.as_str() else { fail ConfigError { message: "'$key' must be a string" } }
+    text.trim()
+}
+
+pub fn profiles_from(text: str) -> Profiles fails { ConfigError } {
+    let root = try { std.json.decode<Map<str, std.json.Value>>(text)? } catch {
+        std.json.Bad { .. } => fail ConfigError { message: "invalid $CONFIG_PATH; expected a JSON object" },
+    }
+    let .Some(raw) = root.lookup("profiles") else { return Profiles { root } }
+    let items = try { std.json.decode<Map<str, std.json.Value>>(raw.encode())? } catch {
+        std.json.Bad { .. } => fail ConfigError { message: "profiles must be a JSON object" },
+    }
+    for name in items.keys_view() {
+        if !valid_profile(name) || !(items.lookup(name) ?? .Null).is_object() {
+            fail ConfigError { message: "invalid profile '$name'; use lowercase letters, digits, - or _ and an object of settings" }
+        }
+    }
+    let preferred = if root.lookup("default_profile") is .Some(v) {
+        let .Some(value) = v.as_str() else { fail ConfigError { message: "default_profile must be a name" } }
+        value
+    } else { "" }
+    if !preferred.is_empty() && !items.contains(preferred) {
+        fail ConfigError { message: "default_profile '$preferred' is missing from profiles" }
+    }
+    Profiles { root, items, preferred, named: true }
+}
+
+pub fn read_profiles() -> Profiles needs { std.sys.Fs } fails { ConfigError } {
+    let text = try {
+        if !std.sys.Fs.exists(CONFIG_PATH)? { return Profiles {} }
+        std.sys.Fs.read_text(CONFIG_PATH)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail ConfigError { message: "cannot read $CONFIG_PATH" },
+    }
+    profiles_from(text)?
+}
+
+pub fn write_profiles(mut profiles: Profiles) needs { std.sys.Fs } fails { ConfigError } {
+    let table = try { std.json.Value.parse(std.json.encode(profiles.items))? } catch {
+        std.json.Bad { .. } => fail ConfigError { message: "cannot encode profiles" },
+    }
+    profiles.root.insert("profiles", table)
+    if profiles.preferred.is_empty() {
+        let _ = profiles.root.remove("default_profile")
+    } else {
+        profiles.root.insert("default_profile", .Str { value: profiles.preferred.clone() })
+    }
+    let raw = std.json.encode(profiles.root)
+    let text = std.json.format_pretty(raw) ?? raw
+    try { std.sys.Fs.write_atomic(CONFIG_PATH, "$text\n")? } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot save $CONFIG_PATH" },
+    }
+}
+
+pub fn root_string(p: Profiles, key: str, fallback: str) -> str fails { ConfigError } {
+    let .Some(value) = p.root.lookup(key) else { return fallback.clone() }
+    let .Some(text) = value.as_str() else { fail ConfigError { message: "shared '$key' must be a string" } }
+    text.trim()
+}
+
+priv fn setting(p: Profiles, profile: std.json.Value, key: str, flag: str) -> str fails { ConfigError } {
+    if !flag.trim().is_empty() { return flag.clone() }
+    if profile.get_view(key).is_some() { return profile_text(profile, key, "")? }
+    root_string(p, key, "")?
+}
+
+pub fn profile_path(name: str, profile: std.json.Value) -> str {
+    if name == "default" && profile.get_view("legacy_state") is .Some(v) {
+        if v.as_bool() ?? false { return ".bloodvein-state.json" }
+    }
+    ".bloodvein/$name/state.json"
+}
+
+pub fn profile_args(base: CliArgs, p: Profiles, name: str) -> CliArgs fails { ConfigError } {
+    let .Some(profile) = p.items.lookup(name) else { fail ConfigError { message: "unknown profile '$name'; run bloodvein list" } }
+    let args = base.clone()
+    args.profile = name.clone()
+    args.url = board_url(setting(p, profile, "url", args.url)?)?
+    if args.name.is_empty() { args.name = profile_text(profile, "name", name)? }
+    args.agent = setting(p, profile, "agent", args.agent)?
+    args.trigger = setting(p, profile, "trigger", args.trigger)?
+    args.guide_mode = setting(p, profile, "guide_mode", args.guide_mode)?
+    args.instructions = setting(p, profile, "instructions", args.instructions)?
+    args.cwd = setting(p, profile, "cwd", args.cwd)?
+    args.channels = setting(p, profile, "channels", args.channels)?
+    args.brief_dir = setting(p, profile, "brief_dir", args.brief_dir)?
+    args.trigger_file = setting(p, profile, "trigger_file", args.trigger_file)?
+    args.session_mode = setting(p, profile, "session_mode", args.session_mode)?
+    if args.guide_refresh.is_empty() {
+        let interval = profile.get("guide_refresh") ?? (p.root.lookup("guide_refresh") ?? .Null)
+        if !interval.is_null() {
+            let .Some(seconds) = interval.as_u64() else { fail ConfigError { message: "guide_refresh must be a nonnegative integer" } }
+            args.guide_refresh = "$seconds"
+        }
+    }
+    if !args.react {
+        let react = profile.get("react") ?? (p.root.lookup("react") ?? .Bool { value: false })
+        let .Some(value) = react.as_bool() else { fail ConfigError { message: "react must be boolean" } }
+        args.react = value
+    }
+    if args.state == ".bloodvein-state.json" { args.state = profile_path(name, profile) }
+    args
+}
+
+pub fn choose_profile(p: Profiles, requested: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { ConfigError } {
+    if !requested.is_empty() {
+        if p.items.contains(requested) { return requested.clone() }
+        let found = ""
+        for key in p.items.keys_view() {
+            let handle = profile_text(p.items.lookup(key) ?? .Null, "name", key)?
+            if handle == requested {
+                if !found.is_empty() {
+                    fail ConfigError { message: "@$requested matches multiple profiles; specify '$found' or '$key' by profile name" }
+                }
+                found = key.clone()
+            }
+        }
+        if found.is_empty() { fail ConfigError { message: "unknown profile '$requested'; run bloodvein list" } }
+        return found
+    }
+    if !p.preferred.is_empty() { return p.preferred.clone() }
+    if p.items.is_empty() { fail ConfigError { message: "no profiles; run bloodvein add" } }
+    if p.items.len() == 1 { return p.items.keys_view()[0].clone() }
+    std.sys.Stdio.eprintln("Choose a Bloodvein profile:")
+    for name in p.items.keys_view() { std.sys.Stdio.eprintln("  $name") }
+    ask("Profile name", "", false)?
+}
+
+pub fn plan_clients(base: CliArgs, no_args: bool) -> Vec<RuntimeConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { ConfigError } {
+    if base.all && (!base.profile.is_empty() || !base.token.is_empty() || !base.invite.is_empty() || !base.name.is_empty() || base.state != ".bloodvein-state.json" || !base.hf_token.is_empty()) {
+        fail ConfigError { message: "--all cannot share --profile, --name, --token, --hf-token, --invite or --state" }
+    }
+    let p = read_profiles() catch {
+        err => {
+            if base.profile.is_empty() && !base.all && !base.url.is_empty() && !base.name.is_empty() && (!base.agent.is_empty() || !base.agent_cmd.is_empty()) {
+                return [resolve_runtime_config(base)?]
+            }
+            fail err
+        }
+    }
+    if !p.named && !base.all && base.profile.is_empty() {
+        let args = base.clone()
+        let first_run = prepare_config(mut args, no_args)?
+        let cfg = resolve_runtime_config(args)?
+        cfg.first_run = first_run
+        return [cfg]
+    }
+    upgrade_flat(mut p)?
+    let out: Vec<RuntimeConfig> = []
+    if base.all {
+        if p.items.len() > 64 { fail ConfigError { message: "--all supports up to 64 concurrent profiles" } }
+        if p.items.is_empty() { fail ConfigError { message: "no profiles; run bloodvein add" } }
+        for name in p.items.keys_view() {
+            out.push(resolve_runtime_config(profile_args(base, p, name)?)?)
+        }
+    } else {
+        if !no_args && base.profile.is_empty() && p.preferred.is_empty() && p.items.len() > 1 {
+            fail ConfigError { message: "specify --profile NAME or --all, or set default_profile" }
+        }
+        let name = choose_profile(p, base.profile)?
+        out.push(resolve_runtime_config(profile_args(base, p, name)?)?)
+    }
+    out
+}

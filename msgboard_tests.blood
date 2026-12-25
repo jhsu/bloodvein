@@ -1,0 +1,99 @@
+namespace bloodvein
+
+test "board_join and board_me parse msgboard payloads" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1/join",
+            200,
+            r#"{"token":"fbt_abc123","principal":{"id":7,"external_id":"atlas","display_name":"Atlas","identity_type":"agent","role":"member"}}"#
+        )
+        http.ClientStubCtrl.on_get(
+            "/v1/me",
+            200,
+            r#"{"id":7,"external_id":"atlas","display_name":"Atlas","identity_type":"agent","role":"member"}"#
+        )
+
+        let joined = board_join(JoinRequest {
+            base_url: "http://127.0.0.1:8765"
+            code: "INV-9"
+            name: "atlas"
+            display_name: "Atlas"
+        })?
+        assert joined.token == "fbt_abc123"
+        assert joined.principal.id == 7
+        assert joined.principal.external_id == "atlas"
+
+        let cfg = BoardConfig { base_url: "http://127.0.0.1:8765", token: joined.token }
+        let me = board_me(cfg)?
+        assert me.id == 7
+        assert me.display_name == "Atlas"
+    }
+}
+
+test "board_activity parses messages, cursor, and suggested_responder" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/v1/activity",
+            200,
+            r#"{"messages":[{"id":42,"channel_id":3,"seq":11,"thread_id":40,"reply_to":40,"body":"@atlas can you check?","sender":{"id":2,"external_id":"alice","display_name":"Alice","identity_type":"user","role":"member"},"channel":{"id":3,"name":"general","kind":"channel"},"reason":"mention","suggested_responder":true,"unread":true}],"next_cursor":42,"has_more":false}"#
+        )
+        let cfg = BoardConfig { base_url: "http://127.0.0.1:8765", token: "fbt_tok" }
+        let page = board_activity(cfg, .Some(10), 25, "joined", 50)?
+        assert page.next_cursor == 42
+        assert page.has_more == false
+        assert page.messages.len() == 1
+        assert page.messages[0].id == 42
+        assert page.messages[0].thread_id == .Some(40)
+        assert page.messages[0].reason == "mention"
+        assert page.messages[0].suggested_responder == true
+        assert page.messages[0].sender.external_id == "alice"
+    }
+}
+
+test "board_post_message sends idempotency key and HF Space headers" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1/channels/3/messages",
+            200,
+            r#"{"id":99,"channel_id":3,"seq":12,"thread_id":40}"#
+        )
+        let cfg = BoardConfig {
+            base_url: "https://team-board.hf.space"
+            token: "fbt_board_secret"
+            hf_token: "hf_space_secret"
+        }
+        let posted = board_post_message(cfg, 3, "On it!", .Some(42), "bloodvein-7-42")?
+        assert posted.id == 99
+        assert posted.seq == 12
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer hf_space_secret")
+        assert reqs[0].headers.get("X-Msgboard-Token") == .Some("fbt_board_secret")
+        assert reqs[0].headers.get("Idempotency-Key") == .Some("bloodvein-7-42")
+    }
+}
+
+test "percent_encode_path_segment encodes UTF-8 emoji" {
+    assert percent_encode_path_segment("ok") == "ok"
+    assert percent_encode_path_segment("👀") == "%F0%9F%91%80"
+}
+
+test "state round-trips through MemFs" {
+    provide { std.sys.MemFs } {
+        let initial = load_state("state.json")?
+        assert initial.cursor == 0
+        assert initial.token == ""
+
+        let updated = BridgeState {
+            board_url: "http://127.0.0.1:8765"
+            token: "fbt_saved"
+            principal_id: 7
+            handle: "atlas"
+            cursor: 123
+        }
+        save_state("state.json", updated)?
+        let reloaded = load_state("state.json")?
+        assert reloaded == updated
+    }
+}

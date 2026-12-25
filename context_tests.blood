@@ -1,0 +1,104 @@
+namespace bloodvein
+
+test "guide cache expires, survives failure and delivers changes once per thread" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Stdio.Null } {
+        let cfg = BoardConfig { base_url: "https://example.org", token: "test" }
+        let cache = GuideCache { text: "old" }
+        let _ = cache.delivered.insert("a")
+        http.ClientStubCtrl.on_get("/v1/guide", 200, "Board rules")
+        refresh_guide(mut cache, cfg, 0, 0, .Filtered, "cache")
+        assert http.ClientStubCtrl.requests().len() == 0
+        refresh_guide(mut cache, cfg, 60, 0, .Filtered, "cache")
+        refresh_guide(mut cache, cfg, 60, 59, .Filtered, "cache")
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert prompt_context(cache, "a", "").contains("Board rules")
+        let _ = cache.delivered.insert("a")
+        assert !prompt_context(cache, "a", "").contains("Board rules")
+        assert prompt_context(cache, "b", "").contains("Board rules")
+        refresh_guide(mut cache, cfg, 60, 60, .Filtered, "cache")
+        assert http.ClientStubCtrl.requests().len() == 2
+        assert cache.delivered.contains("a")
+        assert cache.text == "Board rules"
+    }
+}
+
+test "failed guide refresh retains last known good text" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Stdio.Null } {
+        let cfg = BoardConfig { base_url: "https://example.org", token: "test" }
+        let cache = GuideCache { text: "old" }
+        http.ClientStubCtrl.on_get("/v1/guide", 503, "unavailable")
+        refresh_guide(mut cache, cfg, 60, 100, .Filtered, "cache")
+        assert cache.text == "old"
+    }
+}
+
+test "channel briefs are scoped and reloaded" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("briefs")?
+        std.sys.write_text("briefs/3.md", "first")?
+        assert channel_brief("briefs", 3) == "first"
+        assert channel_brief("briefs", 4) == ""
+        std.sys.write_text("briefs/3.md", "second")?
+        assert channel_brief("briefs", 3) == "second"
+    }
+}
+
+test "filtered guide keeps etiquette and all admin headings, unknown formats pass through" {
+    let manual = "# msgboard for agents\n\n## Join\n\nAPI authentication\n\n## Read and post\n\n    POST endpoint\n\n- Mention people sparingly.\n\n## Tasks\n\nTask overview.\n\n    PUT endpoint\n\n## Workspace guidelines\n\nAdmin rules\n## Join\n\nLocal onboarding"
+    let filtered = guide_for_agent(manual, .Filtered)
+    assert filtered.contains("Mention people sparingly.")
+    assert filtered.contains("Task overview.")
+    assert filtered.ends_with("Admin rules\n## Join\n\nLocal onboarding")
+    assert !filtered.contains("endpoint")
+    assert !filtered.contains("authentication")
+    assert guide_for_agent(manual, .Full) == manual
+    assert guide_for_agent(manual, .Off) == ""
+    assert guide_for_agent("Custom board rules", .Filtered) == "Custom board rules"
+}
+
+test "disk cache survives restart and remains scoped; off skips disk and HTTP" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let board = BoardConfig { base_url: "https://example.org", token: "private" }
+        let raw = "# msgboard for agents\n## Join\n\nExample API\n## Workspace guidelines\n\nCheck author"
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/v1/guide", 200, raw)
+            let first = GuideCache {}
+            refresh_guide(mut first, board, 60, 0, .Filtered, "one")
+            assert !first.text.contains("Example API")
+            assert std.sys.Fs.read_text("one/guide/guide.md")? == raw
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/v1/guide", 503, "error")
+            let restored = GuideCache {}
+            refresh_guide(mut restored, board, 60, 0, .Off, "one")
+            assert restored.text.is_empty()
+            assert http.ClientStubCtrl.requests().is_empty()
+            refresh_guide(mut restored, board, 60, 0, .Full, "one")
+            assert restored.text == raw
+            let isolated = GuideCache {}
+            refresh_guide(mut isolated, board, 60, 0, .Filtered, "two")
+            assert isolated.text.is_empty()
+        }
+    }
+}
+
+test "local instructions reload once per session and clear after removal" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let role = RoleCache {}
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/BLOODVEIN.md", "Review tests")?
+        refresh_role(mut role, "/work", "BLOODVEIN.md")
+        assert role.text == "Review tests"
+        let _ = role.delivered.insert("a")
+        let _ = role.delivered.insert("b")
+        refresh_role(mut role, "/work", "BLOODVEIN.md")
+        assert role.delivered.contains("a")
+        std.sys.write_text("/work/BLOODVEIN.md", "Review docs")?
+        refresh_role(mut role, "/work", "BLOODVEIN.md")
+        assert role.delivered.is_empty()
+        assert role.text == "Review docs"
+        std.sys.Fs.remove("/work/BLOODVEIN.md")?
+        refresh_role(mut role, "/work", "BLOODVEIN.md")
+        assert role.text.is_empty()
+    }
+}

@@ -1,0 +1,57 @@
+namespace bloodvein
+
+/// Reserve a stable sibling lock. Never unlink lock files: flock releases on close or exit.
+pub fn exclusive(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { ConfigError } {
+    let guard = try { std.sys.Fs.try_lock_path(path)? } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot lock '$path'" },
+    }
+    match move guard {
+        .Some(lock) => move lock
+        .None => fail ConfigError { message: "already running or in use: $path" }
+    }
+}
+
+pub fn locked(path: str) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    let guard = try { std.sys.Fs.try_lock_path(path)? } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot inspect lock for '$path'" },
+    }
+    match move guard {
+        .Some(lock) => {
+            std.sys.Fs.Lock.release(move lock)
+            false
+        }
+        .None => true
+    }
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+                err => { if !std.sys.Fs.exists(path)? { fail err } },
+            }
+        }
+        if std.sys.Fs.resolve(path)? != std.path.join(std.sys.Fs.resolve(".")?, path) {
+            fail ConfigError { message: "refusing symlinked profile directory: $path" }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot prepare private directory '$path'" },
+        _ => ?
+    }
+}
+
+pub fn prepare_storage(name: str) needs { std.sys.Fs } fails { ConfigError } {
+    private_dir(".bloodvein")?
+    if !name.is_empty() {
+        if !valid_profile(name) { fail ConfigError { message: "invalid profile name" } }
+        private_dir(".bloodvein/$name")?
+    }
+}
+
+pub fn identity_path(url: str, principal: u64) -> str {
+    let canonical = try { std.url.parse(url)?.text.clone() } catch { std.Malformed { .. } => url.clone() }
+    let digest = std.hash.blake3(canonical)
+    let bytes: Vec<u8> = []
+    for b in digest { bytes.push(b) }
+    ".bloodvein/board-${std.text.to_hex(bytes)}-$principal"
+}

@@ -1,0 +1,707 @@
+namespace bloodvein
+
+/// Errors raised during ACP subprocess startup, transport, or JSON-RPC exchange.
+@derive(Eq, Show)
+pub enum AcpError {
+    Spawn { message: str }
+    Io { message: str }
+    Protocol { message: str }
+    Rpc { code: i64, message: str }
+    Timeout { message: str }
+    Closed { message: str }
+}
+
+/// One option offered by an agent in `session/request_permission`.
+@derive(Eq, Show)
+pub struct PermissionOption {
+    pub option_id: str
+    pub kind: str
+    pub name: str
+}
+
+/// Decision for an incoming `session/request_permission` request.
+@derive(Eq, Show)
+pub enum PermissionDecision {
+    Selected { option_id: str }
+    Cancelled
+}
+
+/// Parsed incoming JSON-RPC 2.0 message from an ACP agent process.
+@derive(Eq, Show)
+pub enum AcpIncoming {
+    /// A JSON-RPC response matching a client request (`id` + `result` or `error`).
+    Response {
+        id_raw: str
+        result_raw: str
+        error_code: Option<i64>
+        error_message: str
+    }
+    /// A `session/update` notification carrying streamed output or status.
+    Update {
+        session_id: str
+        kind: str
+        text: str
+    }
+    /// An agent-to-client `session/request_permission` request requiring a JSON-RPC reply.
+    PermissionRequest {
+        id_raw: str
+        session_id: str
+        title: str
+        tool_kind: str
+        options: Vec<PermissionOption>
+    }
+    /// Another agent-to-client JSON-RPC request that needs a graceful error reply.
+    OtherRequest {
+        id_raw: str
+        method: str
+    }
+    /// Non-actionable notification (ignored cleanly).
+    Notification {
+        method: str
+    }
+}
+
+/// Result of a completed ACP `initialize` handshake.
+@derive(Eq, Show)
+pub struct AcpServerInfo {
+    pub protocol_version: u64
+    pub agent_name: str
+    pub agent_version: str
+    pub load_session: bool = false
+}
+
+/// Encodes a JSON-RPC 2.0 `initialize` request (with trailing newline).
+pub fn encode_initialize(id: u64, client_name: str, client_version: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientInfo\":{\"name\":")
+    std.json.push_str(mut out, client_name)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, client_version)
+    out.push_str("},\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+/// Encodes a JSON-RPC 2.0 `session/new` request (with trailing newline).
+pub fn encode_session_new(id: u64, cwd: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/new\",\"params\":{\"cwd\":")
+    std.json.push_str(mut out, cwd)
+    out.push_str(",\"mcpServers\":[]}}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+/// Encodes a JSON-RPC 2.0 `session/prompt` request (with trailing newline).
+pub fn encode_session_prompt(id: u64, session_id: str, prompt_text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+    std.json.push_str(mut out, session_id)
+    out.push_str(",\"prompt\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, prompt_text)
+    out.push_str("}]}}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+/// Encodes a JSON-RPC 2.0 response to `session/request_permission` (with trailing newline).
+pub fn encode_permission_response(id_raw: str, decision: PermissionDecision) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    match decision {
+        .Selected { option_id } => {
+            out.push_str(",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":")
+            std.json.push_str(mut out, option_id)
+            out.push_str("}}}\n")
+        }
+        .Cancelled => {
+            out.push_str(",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n")
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Encodes a JSON-RPC 2.0 error response for unsupported agent-to-client requests.
+pub fn encode_error_response(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn find_option_by_kind(options: Vec<PermissionOption>, want_kind: str) -> Option<str> {
+    for opt in options {
+        if opt.kind == want_kind {
+            return .Some(opt.option_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_read_only_tool_kind(tool_kind: str) -> bool {
+    tool_kind == "read"
+        || tool_kind == "search"
+        || tool_kind == "fetch"
+        || tool_kind == "think"
+}
+
+/// Evaluates `PermissionPolicy` against an incoming ACP `session/request_permission`.
+pub fn decide_permission(policy: PermissionPolicy, tool_kind: str, options: Vec<PermissionOption>) -> PermissionDecision {
+    let should_allow = match policy {
+        .Deny => false
+        .ReadOnly => is_read_only_tool_kind(tool_kind)
+        .Allow => true
+    }
+    if should_allow {
+        if find_option_by_kind(options, "allow_once") is .Some(id) {
+            return .Selected { option_id: id }
+        }
+        if find_option_by_kind(options, "allow_always") is .Some(id) {
+            return .Selected { option_id: id }
+        }
+        if options.len() > 0 {
+            return .Selected { option_id: options[0].option_id.clone() }
+        }
+        return .Cancelled
+    }
+    if find_option_by_kind(options, "reject_once") is .Some(id) {
+        return .Selected { option_id: id }
+    }
+    if find_option_by_kind(options, "reject_always") is .Some(id) {
+        return .Selected { option_id: id }
+    }
+    .Cancelled
+}
+
+priv fn acp_cursor_str_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return fallback.clone() }
+    if f.kind()? is .Null { return fallback.clone() }
+    f.as_str()?
+}
+
+priv fn raw_cursor_to_str(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.raw()?)
+}
+
+priv fn parse_update_params(params: std.json.Cursor) -> AcpIncoming fails { std.json.Bad } {
+    let session_id = acp_cursor_str_or(params, "sessionId", "")?
+    let .Some(upd) = params.opt_field("update")? else {
+        return .Update { session_id, kind: "unknown", text: "" }
+    }
+    if upd.kind()? is .Null {
+        return .Update { session_id, kind: "unknown", text: "" }
+    }
+    // Support both spec `sessionUpdate` + `content.text` and flat `type` + `text`.
+    let kind_a = acp_cursor_str_or(upd, "sessionUpdate", "")?
+    let kind = if !kind_a.is_empty() { kind_a } else { acp_cursor_str_or(upd, "type", "unknown")? }
+
+    let text: str = match upd.opt_field("content")? {
+        .Some(content) => {
+            if content.kind()? is .Object {
+                acp_cursor_str_or(content, "text", "")?
+            } else if content.kind()? is .Str {
+                content.as_str()?
+            } else {
+                acp_cursor_str_or(upd, "text", "")?
+            }
+        }
+        .None => acp_cursor_str_or(upd, "text", "")?
+    }
+    .Update { session_id, kind, text }
+}
+
+priv fn parse_permission_params(id_raw: str, params: std.json.Cursor) -> AcpIncoming fails { std.json.Bad } {
+    let session_id = acp_cursor_str_or(params, "sessionId", "")?
+    let title: str = ""
+    let tool_kind: str = "other"
+    if params.opt_field("toolCall")? is .Some(tc) {
+        if tc.kind()? is .Object {
+            title = acp_cursor_str_or(tc, "title", "")?
+            tool_kind = acp_cursor_str_or(tc, "kind", "other")?
+        }
+    }
+    if title.is_empty() {
+        title = acp_cursor_str_or(params, "message", "tool permission")?
+    }
+    let options: Vec<PermissionOption> = []
+    if params.opt_field("options")? is .Some(arr) {
+        if arr.kind()? is .Array {
+            let iter = arr
+            while iter.next_elem()? is .Some(item) {
+                if item.kind()? is .Object {
+                    let option_id = acp_cursor_str_or(item, "optionId", "")?
+                    let kind = acp_cursor_str_or(item, "kind", "")?
+                    let name = acp_cursor_str_or(item, "name", option_id)?
+                    if !option_id.is_empty() {
+                        options.push(PermissionOption { option_id, kind, name })
+                    }
+                } else if item.kind()? is .Str {
+                    let s = item.as_str()?
+                    let kind = if s == "allow" { "allow_once" } else if s == "reject" { "reject_once" } else { s.clone() }
+                    options.push(PermissionOption { option_id: s.clone(), kind, name: s })
+                }
+            }
+        }
+    }
+    .PermissionRequest { id_raw: id_raw.clone(), session_id, title, tool_kind, options }
+}
+
+/// Parses one newline-delimited JSON-RPC 2.0 line emitted by an ACP agent.
+pub fn parse_acp_line(line: str) -> AcpIncoming fails { AcpError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail AcpError.Protocol { message: "empty JSON-RPC line" }
+    }
+    try {
+        let root = std.json.Cursor.new(trimmed)
+        let id_opt = root.opt_field("id")?
+        let method_opt = root.opt_field("method")?
+
+        let has_id = match id_opt {
+            .Some(idc) => !(idc.kind()? is .Null)
+            .None => false
+        }
+        let has_method = match method_opt {
+            .Some(mc) => !(mc.kind()? is .Null)
+            .None => false
+        }
+
+        if has_method {
+            let method = root.field("method")?.as_str()?
+            if method == "session/update" {
+                match root.opt_field("params")? {
+                    .Some(params) => {
+                        if params.kind()? is .Object {
+                            return parse_update_params(params)?
+                        }
+                        return .Update { session_id: "", kind: "unknown", text: "" }
+                    }
+                    .None => return .Update { session_id: "", kind: "unknown", text: "" }
+                }
+            }
+            if has_id {
+                let id_raw = raw_cursor_to_str(root.field("id")?)?
+                if method == "session/request_permission" {
+                    match root.opt_field("params")? {
+                        .Some(params) => {
+                            if params.kind()? is .Object {
+                                return parse_permission_params(id_raw, params)?
+                            }
+                            return .PermissionRequest { id_raw, session_id: "", title: "permission", tool_kind: "other", options: [] }
+                        }
+                        .None => return .PermissionRequest { id_raw, session_id: "", title: "permission", tool_kind: "other", options: [] }
+                    }
+                }
+                return .OtherRequest { id_raw, method }
+            }
+            return .Notification { method }
+        }
+
+        if has_id {
+            let id_raw = raw_cursor_to_str(root.field("id")?)?
+            if root.opt_field("error")? is .Some(err) {
+                if err.kind()? is .Object {
+                    let code = err.i64_or("code", -32000)?
+                    let msg = acp_cursor_str_or(err, "message", "unknown ACP error")?
+                    return .Response { id_raw, result_raw: "", error_code: .Some(code), error_message: msg }
+                }
+            }
+            let result_raw = match root.opt_field("result")? {
+                .Some(res) => raw_cursor_to_str(res)?
+                .None => "{}"
+            }
+            return .Response { id_raw, result_raw, error_code: .None, error_message: "" }
+        }
+
+        fail AcpError.Protocol { message: "JSON-RPC message has neither id nor method" }
+    } catch {
+        std.json.Bad { .. } => fail AcpError.Protocol { message: "malformed ACP JSON line: $trimmed" },
+        _ => ?,
+    }
+}
+
+/// Live ACP stdio subprocess client (structurally linear via `std.sys.IoChild`).
+pub struct AcpClient {
+    priv child: std.sys.IoChild
+    priv rx_buf: std.bytes.Bytes
+    priv err_buf: std.bytes.Bytes
+    priv next_id: u64
+    priv permissions: PermissionPolicy
+    priv prompt_timeout_ns: u64
+    priv verbose: bool
+    pub server_info: AcpServerInfo
+}
+
+priv fn drain_stderr(mut child: std.sys.IoChild, mut err_buf: std.bytes.Bytes, verbose: bool) needs { std.sys.Stdio } {
+    let n: u64 = try {
+        child.read_stderr_within(mut err_buf, 0)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    if n > 0 && verbose {
+        let text = std.text.from_utf8_lossy(err_buf)
+        std.sys.Stdio.eprintln("[acp stderr] $text")
+    }
+    err_buf.clear()
+}
+
+priv fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
+    let view_bytes = buf.view_of()
+    for i in 0..view_bytes.len() {
+        if view_bytes[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_line(mut buf: std.bytes.Bytes, nl_pos: u64) -> str {
+    let end = if nl_pos > 0 && buf.view_of()[nl_pos - 1] == '\r' { nl_pos - 1 } else { nl_pos }
+    let line = std.text.from_utf8_lossy(buf.view_range(0, end))
+    buf.consume(nl_pos + 1)
+    line
+}
+
+priv fn write_json_line(mut child: std.sys.IoChild, line: str) fails { AcpError } {
+    try {
+        child.write_all(line)?
+    } catch {
+        std.sys.IoError { .. } => fail AcpError.Io { message: "failed writing JSON-RPC line to ACP child stdin" },
+    }
+}
+
+priv fn read_next_line(mut c: AcpClient, deadline_ns: u64) -> str needs { std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    loop {
+        drain_stderr(mut c.child, mut c.err_buf, c.verbose)
+        if find_newline(c.rx_buf) is .Some(nl) {
+            let line = take_line(mut c.rx_buf, nl)
+            if !line.trim().is_empty() {
+                break line
+            }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail AcpError.Timeout { message: "timed out waiting for ACP agent response" }
+        }
+        let remaining = deadline_ns - now
+        let slice_ns: u64 = if remaining > 250_000_000 { 250_000_000 } else { remaining }
+        let read_res: Result<u64, std.sys.IoError> = try c.child.read_stdout_within(mut c.rx_buf, slice_ns)
+        match read_res {
+            .Ok(0) => {
+                if !c.rx_buf.is_empty() {
+                    let tail = std.text.from_utf8_lossy(c.rx_buf)
+                    c.rx_buf.clear()
+                    if !tail.trim().is_empty() {
+                        break tail
+                    }
+                }
+                fail AcpError.Closed { message: "ACP agent closed stdout unexpectedly" }
+            }
+            .Ok(_) => continue
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .TimedOut || kind is .WouldBlock {
+                    continue
+                }
+                fail AcpError.Io { message: "failed reading ACP agent stdout" }
+            }
+        }
+    }
+}
+
+priv fn handle_agent_side_request(mut c: AcpClient, incoming: AcpIncoming) needs { std.sys.Stdio } fails { AcpError } {
+    match incoming {
+        .PermissionRequest { id_raw, title, tool_kind, options, .. } => {
+            let decision = decide_permission(c.permissions, tool_kind, options)
+            if c.verbose {
+                std.sys.Stdio.eprintln("[bloodvein] permission '$title' ($tool_kind) -> $decision")
+            }
+            write_json_line(mut c.child, encode_permission_response(id_raw, decision))?
+        }
+        .OtherRequest { id_raw, method } => {
+            if c.verbose {
+                std.sys.Stdio.eprintln("[bloodvein] unsupported agent request '$method' -> -32601")
+            }
+            write_json_line(mut c.child, encode_error_response(id_raw, -32601, "Method '$method' not enabled in bloodvein"))?
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_initialize_result(result_raw: str) -> AcpServerInfo {
+    try {
+        let root = std.json.Cursor.new(result_raw)
+        let protocol_version = root.u64_or("protocolVersion", 1)?
+        let agent_name: str = ""
+        let agent_version: str = ""
+        if root.opt_field("agentInfo")? is .Some(info) {
+            if info.kind()? is .Object {
+                agent_name = acp_cursor_str_or(info, "name", "")?
+                agent_version = acp_cursor_str_or(info, "version", "")?
+            }
+        }
+        let load_session = if root.opt_field("agentCapabilities")? is .Some(caps) {
+            if caps.opt_field("loadSession")? is .Some(flag) { flag.as_bool()? } else { false }
+        } else { false }
+        AcpServerInfo { protocol_version, agent_name, agent_version, load_session }
+    } catch {
+        std.json.Bad { .. } => AcpServerInfo { protocol_version: 1, agent_name: "", agent_version: "" },
+    }
+}
+
+/// Spawns an ACP agent process and completes the JSON-RPC `initialize` handshake.
+pub fn AcpClient.spawn(launch: AgentLaunch, cwd: str, permissions: PermissionPolicy, prompt_timeout_ns: u64, verbose: bool) -> AcpClient needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    let base_cmd = std.sys.command(launch.program)
+    let cmd = std.sys.Command {
+        program: base_cmd.program
+        args: launch.args.clone()
+        cwd: if cwd.is_empty() { "." } else { cwd.clone() }
+        env: launch.env.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { path, .. } => fail AcpError.Spawn { message: "failed to spawn ACP agent '$path'" },
+    }
+
+    let client = AcpClient {
+        child
+        rx_buf: std.bytes.Bytes.new()
+        err_buf: std.bytes.Bytes.new()
+        next_id: 1
+        permissions
+        prompt_timeout_ns
+        verbose
+        server_info: AcpServerInfo { protocol_version: 1, agent_name: launch.label.clone(), agent_version: "" }
+    }
+
+    let init_res: Result<AcpServerInfo, AcpError> = try AcpClient.perform_initialize(mut client)
+    match init_res {
+        .Ok(info) => {
+            client.server_info = info
+            client
+        }
+        .Err(err) => {
+            AcpClient.close(move client)
+            fail err
+        }
+    }
+}
+
+priv fn AcpClient.perform_initialize(mut c: AcpClient) -> AcpServerInfo needs { std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    let req_id = c.next_id
+    c.next_id += 1
+    let want_id = "$req_id"
+    write_json_line(mut c.child, encode_initialize(req_id, "bloodvein", "0.1.0"))?
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        let line = read_next_line(mut c, deadline)?
+        let incoming = parse_acp_line(line)?
+        match incoming {
+            .Response { id_raw, result_raw, error_code, error_message } if id_raw == want_id => {
+                if error_code is .Some(code) {
+                    fail AcpError.Rpc { code, message: error_message.clone() }
+                }
+                break parse_initialize_result(result_raw)
+            }
+            .PermissionRequest { .. } | .OtherRequest { .. } => {
+                handle_agent_side_request(mut c, incoming)?
+            }
+            _ => continue
+        }
+    }
+}
+
+/// Only fall back for unavailable sessions. Preserve mappings on transport and auth errors.
+pub fn AcpClient.open_session(mut c: AcpClient, cwd: str, existing: str) -> str needs { std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    if !existing.is_empty() && c.server_info.load_session {
+        let loaded: Result<str, AcpError> = try AcpClient.request_session(mut c, cwd, existing)
+        match loaded {
+            .Ok(sid) => return sid.clone()
+            .Err(.Rpc { code, .. }) if code == -32002 || code == -32601 => {
+                std.sys.Stdio.eprintln("[bloodvein] saved session unavailable; starting a new conversation")
+            }
+            .Err(err) => fail err
+        }
+    }
+    AcpClient.request_session(mut c, cwd, "")?
+}
+
+priv fn AcpClient.request_session(mut c: AcpClient, cwd: str, existing: str) -> str needs { std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    let req_id = c.next_id
+    c.next_id += 1
+    let want_id = "$req_id"
+    if existing.is_empty() {
+        write_json_line(mut c.child, encode_session_new(req_id, cwd))?
+    } else {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"session/load\",\"params\":{\"cwd\":")
+        std.json.push_str(mut out, cwd)
+        out.push_str(",\"sessionId\":")
+        std.json.push_str(mut out, existing)
+        out.push_str(",\"mcpServers\":[]}}\n")
+        write_json_line(mut c.child, std.text.from_utf8_lossy(out))?
+    }
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        let line = read_next_line(mut c, deadline)?
+        let incoming = parse_acp_line(line)?
+        match incoming {
+            .Response { id_raw, result_raw, error_code, error_message } if id_raw == want_id => {
+                if error_code is .Some(code) {
+                    fail AcpError.Rpc { code, message: error_message.clone() }
+                }
+                // Ignore replayed updates until session/load acknowledges the request.
+                if !existing.is_empty() { break existing.clone() }
+                let sid = try {
+                    std.json.Cursor.new(result_raw).field("sessionId")?.as_str()?
+                } catch {
+                    std.json.Bad { .. } => fail AcpError.Protocol { message: "session/new response missing sessionId" },
+                }
+                break sid
+            }
+            .PermissionRequest { .. } | .OtherRequest { .. } => {
+                handle_agent_side_request(mut c, incoming)?
+            }
+            _ => continue
+        }
+    }
+}
+
+/// Sends a prompt turn via `session/prompt`, collecting streamed `agent_message_chunk` output
+/// and handling any `session/request_permission` callbacks until the turn completes.
+pub fn AcpClient.prompt(mut c: AcpClient, session_id: str, text: str) -> str needs { std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    let req_id = c.next_id
+    c.next_id += 1
+    let want_id = "$req_id"
+    write_json_line(mut c.child, encode_session_prompt(req_id, session_id, text))?
+
+    let reply = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + c.prompt_timeout_ns
+    loop {
+        let line = read_next_line(mut c, deadline)?
+        let incoming = parse_acp_line(line)?
+        match incoming {
+            .Update { session_id: source, kind, text: chunk } if source == session_id => {
+                if kind == "agent_message_chunk" && !chunk.is_empty() {
+                    reply.push_str(chunk)
+                }
+            }
+            .PermissionRequest { .. } | .OtherRequest { .. } => {
+                handle_agent_side_request(mut c, incoming)?
+            }
+            .Response { id_raw, result_raw, error_code, error_message } if id_raw == want_id => {
+                if error_code is .Some(code) {
+                    fail AcpError.Rpc { code, message: error_message.clone() }
+                }
+                if reply.is_empty() {
+                    // Fallback if an ACP implementation returns text directly in result.
+                    let direct: Option<str> = try {
+                        let s = acp_cursor_str_or(std.json.Cursor.new(result_raw), "text", "")?
+                        if s.is_empty() { .None } else { .Some(s) }
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if direct is .Some(direct_text) {
+                        reply.push_str(direct_text)
+                    }
+                }
+                break std.text.from_utf8_lossy(reply)
+            }
+            _ => continue
+        }
+    }
+}
+
+/// Gracefully closes the ACP child process stdin and terminates it if it does not exit promptly.
+pub fn AcpClient.close(move c: AcpClient) needs { std.sys.Process } {
+    c.child.close_stdin()
+    let exited: Option<std.sys.Exit> = try {
+        c.child.wait_within(500_000_000)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if exited is .Some(_) {
+        let _ = try { c.child.close_exit()? } catch { std.sys.IoError { .. } => std.sys.Exit.Code(0) }
+    } else {
+        c.child.abort()
+    }
+}
+
+/// Service seam abstracting ACP session management so bridge logic can be tested deterministically.
+pub service AgentBackend {
+    fn restart() fails { AcpError }
+    fn open_session(cwd: str, existing: str) -> str fails { AcpError }
+    fn send_prompt(session_id: str, prompt: str) -> str fails { AcpError }
+}
+
+priv fn spawn_acp_mutex(
+    launch: AgentLaunch,
+    cwd: str,
+    permissions: PermissionPolicy,
+    prompt_timeout_ns: u64,
+    verbose: bool
+) -> Mutex<AcpClient> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    let client = AcpClient.spawn(launch, cwd, permissions, prompt_timeout_ns, verbose)?
+    Mutex.new<AcpClient>(move client)
+}
+
+priv fn close_acp_mutex(move m: Mutex<AcpClient>) needs { std.sys.Process } {
+    let client = Mutex.into_inner<AcpClient>(move m)
+    AcpClient.close(move client)
+}
+
+/// Live `AgentBackend` layer backed by a spawned ACP child process.
+pub layer AgentBackend.Acp(
+    launch: AgentLaunch,
+    cwd: str,
+    permissions: PermissionPolicy,
+    prompt_timeout_ns: u64,
+    verbose: bool
+): AgentBackend needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AcpError } {
+    let cell: Mutex<AcpClient> = spawn_acp_mutex(launch, cwd, permissions, prompt_timeout_ns, verbose)?
+    defer close_acp_mutex(move cell)
+
+    fn restart() fails { AcpError } {
+        let replaced = Mutex.with<AcpClient, Result<(), AcpError>>(cell, { mut c =>
+            let res: Result<AcpClient, AcpError> = try AcpClient.spawn(launch, cwd, permissions, prompt_timeout_ns, verbose)
+            match res {
+                .Ok(fresh) => {
+                    let old = std.mem.replace(mut c, move fresh)
+                    AcpClient.close(move old)
+                    .Ok(())
+                }
+                .Err(err) => .Err(err)
+            }
+        })
+        replaced?
+    }
+
+    fn open_session(session_cwd: str, existing: str) -> str fails { AcpError } {
+        let res = Mutex.with<AcpClient, Result<str, AcpError>>(cell, { mut c => try AcpClient.open_session(mut c, session_cwd, existing) })
+        match res {
+            .Ok(sid) => sid
+            .Err(err) => fail err
+        }
+    }
+
+    fn send_prompt(session_id: str, prompt: str) -> str fails { AcpError } {
+        let res = Mutex.with<AcpClient, Result<str, AcpError>>(cell, { mut c => try AcpClient.prompt(mut c, session_id, prompt) })
+        match res {
+            .Ok(reply) => reply
+            .Err(err) => fail err
+        }
+    }
+}

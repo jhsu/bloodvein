@@ -1,0 +1,115 @@
+namespace bloodvein
+
+test "parses ACP session/update in both spec and flat formats" {
+    let spec_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}"#
+    let p1 = parse_acp_line(spec_line)?
+    assert p1 == .Update { session_id: "s1", kind: "agent_message_chunk", text: "Hello " }
+
+    let flat_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"type":"agent_message_chunk","text":"world!"}}}"#
+    let p2 = parse_acp_line(flat_line)?
+    assert p2 == .Update { session_id: "s1", kind: "agent_message_chunk", text: "world!" }
+}
+
+test "parses ACP permission request and applies Deny, ReadOnly, and Allow policies" {
+    let req_line = r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"title":"Run tests","kind":"execute"},"options":[{"optionId":"allow_1","name":"Allow once","kind":"allow_once"},{"optionId":"reject_1","name":"Reject once","kind":"reject_once"}]}}"#
+    let parsed = parse_acp_line(req_line)?
+    match parsed {
+        .PermissionRequest { id_raw, tool_kind, options, .. } => {
+            assert id_raw == "7"
+            assert tool_kind == "execute"
+            assert decide_permission(.Deny, tool_kind, options) == .Selected { option_id: "reject_1" }
+            assert decide_permission(.ReadOnly, tool_kind, options) == .Selected { option_id: "reject_1" }
+            assert decide_permission(.ReadOnly, "read", options) == .Selected { option_id: "allow_1" }
+            assert decide_permission(.Allow, tool_kind, options) == .Selected { option_id: "allow_1" }
+        }
+        _ => assert false
+    }
+}
+
+test "encodes ACP JSON-RPC messages as valid JSON lines" {
+    let init = encode_initialize(1, "bloodvein", "0.1.0")
+    assert init.ends_with("\n")
+    let c1 = std.json.Cursor.new(init.trim())
+    assert c1.field("method")?.as_str()? == "initialize"
+    assert c1.field("id")?.as_u64()? == 1
+
+    let perm = encode_permission_response("7", .Selected { option_id: "reject_1" })
+    let c2 = std.json.Cursor.new(perm.trim())
+    assert c2.field("id")?.as_u64()? == 7
+    assert c2.field("result")?.field("outcome")?.field("optionId")?.as_str()? == "reject_1"
+}
+
+test "AcpClient completes live stdio handshake, permission denial, and streaming prompt" {
+    let py_script = """
+import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "mock-acp", "version": "0.1"}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-live-1"}}), flush=True)
+    elif method == "session/load":
+        if msg["params"]["sessionId"] in ("missing", "denied"):
+            code = -32002 if msg["params"]["sessionId"] == "missing" else -32000
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":code,"message":"load failed"}}), flush=True)
+            continue
+        assert msg["params"] == {"sessionId":"saved", "cwd":"/work", "mcpServers":[]}
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"type":"agent_message_chunk","text":"private"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"type":"agent_message_chunk","text":"unrelated"}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {"sessionId": "sess-live-1", "toolCall": {"title": "Run shell", "kind": "execute"}, "options": [{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}, {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]}}), flush=True)
+        perm_resp = json.loads(sys.stdin.readline())
+        outcome = perm_resp["result"]["outcome"]["optionId"]
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-live-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "denied=" + outcome + "; "}}}}), flush=True)
+        text = msg["params"]["prompt"][0]["text"]
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-live-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "echo:" + text}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"""
+    provide { std.sys.Host } {
+        let launch = AgentLaunch {
+            label: "mock-acp"
+            program: "python3"
+            args: ["-u", "-c", py_script]
+        }
+        let client = AcpClient.spawn(launch, ".", .Deny, 15_000_000_000, false)?
+        defer AcpClient.close(move client)
+        assert client.server_info.agent_name == "mock-acp"
+        assert AcpClient.open_session(mut client, "/work", "saved")? == "saved"
+        assert AcpClient.open_session(mut client, "/work", "missing")? == "sess-live-1"
+        let denied: Result<str, AcpError> = try AcpClient.open_session(mut client, "/work", "denied")
+        assert denied.is_err()
+        let sid = AcpClient.open_session(mut client, ".", "")?
+        assert sid == "sess-live-1"
+        let reply = AcpClient.prompt(mut client, sid, "ping")?
+        assert reply == "denied=reject_once; echo:ping"
+    }
+}
+
+test "backend can replace an exited ACP child and open a new session" {
+    let script = """
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg["method"] == "session/prompt":
+        break
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"fresh"}}), flush=True)
+"""
+    let launch = AgentLaunch { label: "mock", program: "python3", args: ["-u", "-c", script] }
+    provide { std.sys.Host } {
+        provide { AgentBackend.Acp(launch, ".", .Deny, 5_000_000_000, false) } {
+            let sid = AgentBackend.open_session(".", "")?
+            let failed: Result<str, AcpError> = try AgentBackend.send_prompt(sid, "test")
+            assert failed.is_err()
+            AgentBackend.restart()?
+            assert AgentBackend.open_session(".", "")? == "fresh"
+            assert AgentBackend.open_session(".", "saved")? == "fresh"
+        }
+    }
+}

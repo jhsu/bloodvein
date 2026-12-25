@@ -1,0 +1,180 @@
+namespace bloodvein
+
+/// `bloodvein` entrypoint: bridges an ACP-compatible AI agent process to `huggingface/msgboard`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let positional = if !argv.is_empty() && !argv[0].starts_with("-") { argv[0].clone() } else { "" }
+        let flags = if positional.is_empty() { argv.clone() } else { argv.slice(1, argv.len()) }
+        if positional == "add" || positional == "list" || positional == "status" || positional == "remove" {
+            try { manage_profiles(positional, flags)? } catch {
+                ConfigError { message } => {
+                    std.sys.Stdio.eprintln("bloodvein: $message")
+                    return 2
+                }
+            }
+            return 0
+        }
+        if argv.contains("--help") || argv.contains("-h") {
+            std.sys.Stdio.eprintln("bloodvein [PROFILE] [OPTIONS] | add [PROFILE] | list | status | remove PROFILE | --all")
+        }
+        let cli_args = try {
+            cli.parse_versioned<CliArgs>("bloodvein", "0.1.0", flags)?
+        } catch {
+            u => return cli.report(u),
+        }
+
+        let clients = try {
+            if !positional.is_empty() {
+                if !cli_args.profile.is_empty() { fail ConfigError { message: "choose one profile" } }
+                cli_args.profile = positional.clone()
+            }
+            plan_clients(cli_args, argv.is_empty())?
+        } catch {
+            ConfigError { message } => {
+                std.sys.Stdio.eprintln("bloodvein config error: $message")
+                return 2
+            }
+        }
+
+        // Install the watcher before the worker pool inherits the signal mask.
+        let watcher = try { std.sys.Signals.open([.Int, .Term])? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodvein: cannot watch SIGINT/SIGTERM")
+                return 1
+            }
+        }
+        defer close_signal_watcher(move watcher)
+        provide { std.tasks.PoolTasks } {
+            let done = std.sync.Atomic.new<bool>(false)
+            scope {
+                let worker = fork {
+                    let status = if clients.len() == 1 {
+                        run_bridge(clients[0])
+                    } else {
+                        let results = std.tasks.for_n_bounded<u8>(clients.len(), clients.len()) { i =>
+                            run_bridge(clients[i])
+                        }
+                        if results.contains(1) { 1 } else { 0 }
+                    }
+                    done.store(true, .Release)
+                    status
+                }
+                // Signals wake this wait immediately. The timeout bounds normal exit latency.
+                let stop = false
+                let failed = false
+                while !done.load(.Acquire) {
+                    let signal = try { std.sys.Signals.wait(watcher, .Some(50_000_000))? } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("[bloodvein] signal watcher failed")
+                            failed = true
+                            break
+                        }
+                    }
+                    if signal is .Some(sig) {
+                        std.sys.Stdio.eprintln("[bloodvein] received $sig; shutting down")
+                        stop = true
+                        break
+                    }
+                }
+                if stop || failed { std.tasks.scope_token().cancel() }
+                let result = std.tasks.Task.join_ok(move worker)
+                if failed { 1 } else if stop { 0 } else { result }
+            }
+        }
+    }
+}
+
+priv fn run_bridge(runtime: RuntimeConfig) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net,
+    std.sys.Dns, std.sys.Stdio, std.sys.Random, std.sys.Poll, std.sys.TlsRoots
+} {
+    let label = if runtime.profile.is_empty() { "bloodvein" } else { "bloodvein:${runtime.profile}" }
+    let status = try {
+        prepare_storage(runtime.profile)?
+        if runtime.profile.is_empty() {
+            listen(runtime)
+        } else {
+            let guard = exclusive(".bloodvein/${runtime.profile}/instance")?
+            defer std.sys.Fs.Lock.release(move guard)
+            listen(runtime)
+        }
+    } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("[$label] $message")
+            1
+        }
+    }
+    if status != 0 { std.sys.Stdio.eprintln("[$label] stopped with an error") }
+    status
+}
+
+priv fn listen(runtime: RuntimeConfig) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net,
+    std.sys.Dns, std.sys.Stdio, std.sys.Random, std.sys.Poll, std.sys.TlsRoots
+} {
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: runtime.allow_http
+        allow_private_ips: runtime.allow_private_ips
+    }
+
+    try {
+        let state_guard = exclusive(runtime.state_path)?
+        defer std.sys.Fs.Lock.release(move state_guard)
+        if !runtime.profile.is_empty() {
+            std.sys.Stdio.eprintln("[bloodvein:${runtime.profile}] starting ${runtime.launch.label}")
+        }
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            let login = authenticate(runtime)?
+            let identity = exclusive(identity_path(runtime.base_url, login.state.principal_id))?
+            defer std.sys.Fs.Lock.release(move identity)
+            provide { AgentBackend.Acp(
+                runtime.launch,
+                runtime.cwd,
+                runtime.permissions,
+                runtime.prompt_timeout_ns,
+                runtime.verbose
+            ) } {
+                let runner = init_bridge(runtime, login)?
+                if runtime.first_run {
+                    save_local_config(LocalConfig {
+                        url: runtime.base_url.clone()
+                        name: runner.state.handle.clone()
+                        agent: runtime.launch.label.clone()
+                    })?
+                    std.sys.Stdio.eprintln("[bloodvein] saved $CONFIG_PATH")
+                }
+                run_loop(mut runner)?
+            }
+        }
+        0
+    } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("bloodvein config error: $message")
+            1
+        }
+        AcpError.Spawn { message } => {
+            std.sys.Stdio.eprintln("bloodvein ACP spawn error: $message")
+            1
+        }
+        AcpError.Io { message } | AcpError.Protocol { message } | AcpError.Timeout { message } | AcpError.Closed { message } => {
+            std.sys.Stdio.eprintln("bloodvein ACP error: $message")
+            1
+        }
+        AcpError.Rpc { code, message } => {
+            std.sys.Stdio.eprintln("bloodvein ACP RPC error ($code): $message")
+            1
+        }
+        err => {
+            std.sys.Stdio.eprintln("bloodvein error: $err")
+            1
+        }
+    }
+}
+
+priv fn close_signal_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Signals.close(move w)
+    if close_res is .Err(std.sys.IoError { path, .. }) {
+        std.sys.Stdio.eprintln("[bloodvein] failed closing signal watcher: $path")
+    }
+}

@@ -1,0 +1,120 @@
+namespace bloodvein
+
+test "no arguments prompt once; local defaults and explicit overrides never prompt" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let args = cli.parse<CliArgs>([])?
+        std.sys.Stdio.Capture.feed_text("https://board.example/\natlas\none-time-code\nopencode\n")
+        assert prepare_config(mut args, true)?
+        assert args.url == "https://board.example"
+        assert args.invite == "one-time-code"
+        assert args.name == "atlas"
+        assert args.agent == "opencode"
+        assert !std.sys.Fs.exists(CONFIG_PATH)?
+        save_local_config(LocalConfig { url: args.url.clone(), name: args.name.clone(), agent: args.agent.clone() })?
+        assert !std.sys.Fs.read_text(CONFIG_PATH)?.contains("one-time-code")
+        std.sys.Stdio.Capture.clear_stderr()
+        let next = cli.parse<CliArgs>([])?
+        assert !prepare_config(mut next, true)?
+        assert next.name == "atlas"
+        assert next.url == args.url
+        assert next.agent == "opencode"
+        let flags = cli.parse<CliArgs>(["--agent", "claude", "--name", "override", "--url", "https://other.example"])?
+        assert !prepare_config(mut flags, false)?
+        assert flags.name == "override"
+        assert flags.agent == "claude"
+        assert flags.url == "https://other.example"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "flags without a local config bypass setup" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let args = cli.parse<CliArgs>(["--verbose"])?
+        assert !prepare_config(mut args, false)?
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert !std.sys.Fs.exists(CONFIG_PATH)?
+    }
+}
+
+test "setup reuses matching saved login without asking for credentials" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let args = cli.parse<CliArgs>([])?
+        save_state(args.state, BridgeState { board_url: "https://team.example", handle: "atlas", token: "private" })?
+        std.sys.Stdio.Capture.feed_text("\n\n")
+        assert prepare_config(mut args, true)?
+        assert args.url == "https://team.example"
+        assert args.invite.is_empty()
+        assert args.agent == "claude"
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("private")
+    }
+}
+
+test "malformed or credential-bearing config is rejected without replacement" {
+    provide { std.sys.MemFs } {
+        for text in ["{", r#"{"url":"https://board.example/?invite=secret","name":"bot"}"#, r#"{"url":"https://user:secret@example.org","name":"bot"}"#] {
+            std.sys.write_text(CONFIG_PATH, text)?
+            let args = cli.parse<CliArgs>([])?
+            let result: Result<bool, ConfigError> = try apply_local_config(mut args, "")
+            assert result.is_err()
+            assert std.sys.Fs.read_text(CONFIG_PATH)? == text
+        }
+    }
+}
+
+test "partial flags override only supplied fields and preserve the local file" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let text = r#"{"url":"https://board.example","name":"atlas","agent":"opencode"}"#
+        std.sys.write_text(CONFIG_PATH, text)?
+        let args = cli.parse<CliArgs>(["-a", "codex"])?
+        assert !prepare_config(mut args, false)?
+        let cfg = resolve_runtime_config(args)?
+        assert cfg.launch.label == "codex"
+        assert cfg.base_url == "https://board.example"
+        assert cfg.agent_name == "atlas"
+        assert std.sys.Fs.read_text(CONFIG_PATH)? == text
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "explicit overrides bypass invalid saved values and environment credentials" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("MSGBOARD_URL", "https://env.example")
+        std.sys.Env.Test.set("MSGBOARD_TOKEN", "old-token")
+        std.sys.write_text(CONFIG_PATH, r#"{"url":false,"name":"","agent":"opencode"}"#)?
+        let args = cli.parse<CliArgs>(["--url", "https://other.example", "-n", "other", "--invite", "new-code"])?
+        assert !prepare_config(mut args, false)?
+        let cfg = resolve_runtime_config(args)?
+        assert cfg.base_url == "https://other.example"
+        assert cfg.agent_name == "other"
+        assert cfg.launch.label == "opencode"
+        assert cfg.invite == "new-code"
+        assert cfg.token.is_empty()
+        std.sys.write_text(CONFIG_PATH, "{")?
+        let full = cli.parse<CliArgs>(["-u", "https://other.example", "-n", "other", "-a", "claude"])?
+        assert !prepare_config(mut full, false)?
+        assert full.agent == "claude"
+    }
+}
+
+test "guide settings and instruction path accept local defaults and explicit overrides including zero" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Tty.Live } {
+        std.sys.write_text(CONFIG_PATH, r#"{"url":"https://board.example","name":"atlas","trigger":"adaptive","guide_mode":"full","guide_refresh":90,"instructions":"roles/atlas.md"}"#)?
+        let local = cli.parse<CliArgs>([])?
+        assert !prepare_config(mut local, true)?
+        let cfg = resolve_runtime_config(local)?
+        assert cfg.trigger == .Adaptive
+        assert cfg.guide_mode == .Full
+        assert cfg.guide_refresh == 90
+        assert cfg.instructions == "roles/atlas.md"
+        let flags = cli.parse<CliArgs>(["--trigger", "suggested", "--guide-mode", "off", "--instructions", "off", "--guide-refresh", "0"])?
+        assert !prepare_config(mut flags, false)?
+        let changed = resolve_runtime_config(flags)?
+        assert changed.trigger == .Suggested
+        assert changed.guide_mode == .Off
+        assert changed.guide_refresh == 0
+        assert changed.instructions == "off"
+        let invalid = cli.parse<CliArgs>(["--url", "https://board.example", "--instructions", "../private.md"])?
+        let result: Result<RuntimeConfig, ConfigError> = try resolve_runtime_config(invalid)
+        assert result.is_err()
+    }
+}

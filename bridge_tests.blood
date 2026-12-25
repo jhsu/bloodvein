@@ -1,0 +1,413 @@
+namespace bloodvein
+
+priv struct MockAgentState {
+    next_session: u64 = 1
+    prompts_seen: Vec<str> = []
+}
+
+priv layer AgentBackend.Mock: AgentBackend needs {} {
+    let state: Mutex<MockAgentState> = Mutex.new<MockAgentState>(MockAgentState {})
+
+    fn restart() {}
+
+    fn open_session(cwd: str, existing: str) -> str fails { AcpError } {
+        let _ = cwd
+        if !existing.is_empty() { return existing.clone() }
+        Mutex.with<MockAgentState, str>(state, { mut st =>
+            let id = st.next_session
+            st.next_session += 1
+            "mock-sess-$id"
+        })
+    }
+
+    fn send_prompt(session_id: str, prompt: str) -> str fails { AcpError } {
+        Mutex.with<MockAgentState, str>(state, { mut st =>
+            st.prompts_seen.push(prompt.clone())
+            if prompt.contains("Another agent contributed") && prompt.contains("new diagnostic evidence") && prompt.contains("answer") {
+                "REPLY\nApply the missing migration."
+            } else if prompt.contains("Optional thread follow-up") && prompt.contains("previous contribution") {
+                if prompt.contains("specific question here") { "REPLY\nA useful answer" } else { "SKIP" }
+            } else if prompt.contains("return exactly NO_REPLY") && prompt.contains("thanks atlas") {
+                " NO_REPLY\n"
+            } else { "Ack from $session_id" }
+        })
+    }
+}
+
+priv fn sample_msg(id: u64, sender_id: u64, reason: str, suggested: bool) -> BoardMessage {
+    BoardMessage {
+        id
+        channel_id: 3
+        seq: id
+        thread_id: .None
+        reply_to: .None
+        body: "hello world"
+        sender: Principal {
+            id: sender_id
+            external_id: "alice"
+            display_name: "Alice"
+            identity_type: "user"
+            role: "member"
+        }
+        channel: .Some(ChannelRef { id: 3, name: "general", kind: "channel" })
+        reason: reason.clone()
+        suggested_responder: suggested
+        unread: true
+    }
+}
+
+test "should_respond enforces trigger policy and ignores self messages" {
+    let own = sample_msg(1, 7, "mention", true)
+    assert !should_respond(own, 7, .All)
+
+    let ch_noise = sample_msg(2, 2, "channel", false)
+    assert !should_respond(ch_noise, 7, .Suggested)
+    assert !should_respond(ch_noise, 7, .Mention)
+    assert should_respond(ch_noise, 7, .All)
+
+    let reply_suggested = sample_msg(3, 2, "reply", true)
+    assert should_respond(reply_suggested, 7, .Suggested)
+    assert !should_respond(reply_suggested, 7, .Mention)
+
+    let dm = sample_msg(4, 2, "dm", false)
+    assert should_respond(dm, 7, .Suggested)
+    assert should_respond(dm, 7, .Mention)
+}
+
+test "end-to-end bridge joins, filters activity, replies via ACP, and persists cursor" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(.empty()), AgentBackend.Mock } {
+        http.ClientStubCtrl.on_post(
+            "/v1/join",
+            200,
+            r#"{"token":"fbt_live","principal":{"id":7,"external_id":"atlas","display_name":"Atlas","identity_type":"agent","role":"member"}}"#
+        )
+        http.ClientStubCtrl.on_get(
+            "/v1/me",
+            200,
+            r#"{"id":7,"external_id":"atlas","display_name":"Atlas","identity_type":"agent","role":"member"}"#
+        )
+        http.ClientStubCtrl.on_get("/v1/guide", 200, "Board rules")
+        http.ClientStubCtrl.on_patch("/v1/principals/7", 200, r#"{"id":7}"#)
+        // Bootstrap cursor poll (no `after` query param) returns cursor 10.
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v1/activity?limit=1&channels=joined" },
+            200,
+            r#"{"messages":[],"next_cursor":10,"has_more":false}"#
+        )
+        // First active poll (after=10) returns one background message and one mention.
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v1/activity?limit=50&after=10&wait=5&channels=joined" },
+            200,
+            r#"{"messages":[{"id":11,"channel_id":3,"seq":5,"thread_id":null,"reply_to":null,"body":"just chatting","sender":{"id":2,"external_id":"bob","display_name":"Bob","identity_type":"user","role":"member"},"channel":{"id":3,"name":"general","kind":"channel"},"reason":"channel","suggested_responder":false,"unread":true},{"id":12,"channel_id":3,"seq":6,"thread_id":null,"reply_to":null,"body":"@atlas status?","sender":{"id":2,"external_id":"bob","display_name":"Bob","identity_type":"user","role":"member"},"channel":{"id":3,"name":"general","kind":"channel"},"reason":"mention","suggested_responder":true,"unread":true}],"next_cursor":12,"has_more":false}"#
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/channels/3/messages",
+            200,
+            r#"{"id":13,"channel_id":3,"seq":7,"thread_id":12}"#
+        )
+        http.ClientStubCtrl.on_post("/v1/channels/3/read", 200, r#"{"ok":true}"#)
+
+        let runtime = RuntimeConfig {
+            base_url: "http://127.0.0.1:8765"
+            token: ""
+            invite: "INV-CODE"
+            agent_name: "atlas"
+            display_name: "Atlas"
+            hf_token: ""
+            launch: AgentLaunch { label: "mock", program: "mock", args: [] }
+            cwd: "."
+            channels: "joined"
+            trigger: .Suggested
+            permissions: .Deny
+            session_mode: .PerThread
+            wait_secs: 5
+            state_path: "bridge-state.json"
+            allow_http: true
+            allow_private_ips: true
+            react: false
+            dry_run: false
+            max_turns: 1
+            prompt_timeout_ns: 10_000_000_000
+            verbose: false
+        }
+
+        // An explicit invite must take precedence over a prior login on this board.
+        save_state(runtime.state_path, BridgeState {
+            board_url: runtime.base_url.clone(), principal_id: 2, token: "previous", cursor: 99
+        })?
+        let runner = init_bridge(runtime, authenticate(runtime)?)?
+        assert runner.state.token == "fbt_live"
+        assert runner.state.cursor == 10
+
+        runner.runtime.trigger_file = "policy"
+        std.sys.write_text("policy", "all")?
+        reload_trigger(mut runner.runtime)
+        assert runner.runtime.trigger == .All
+        std.sys.write_text("policy", "invalid")?
+        reload_trigger(mut runner.runtime)
+        assert runner.runtime.trigger == .All
+        std.sys.write_text("policy", "mention\n")?
+        runner.restart_pending = true
+        runner.sessions.insert("stale", "old")
+        let replied = poll_once(mut runner)?
+        assert replied == 1
+        assert runner.runtime.trigger == .Mention
+        assert !runner.sessions.contains("stale")
+        assert !runner.restart_pending
+        assert runner.state.cursor == 12
+        assert runner.sessions.lookup("3:12") == .Some("mock-sess-1")
+        assert saved_session(runner.session_dir, "3:12")? == "mock-sess-1"
+        runner.sessions = Map.new()
+        assert route_session(mut runner, "3:12")? == "mock-sess-1"
+        assert route_session(mut runner, "4:12")? == "mock-sess-2"
+        assert route_session(mut runner, "3:13")? == "mock-sess-3"
+        assert route_session(mut runner, "shared")? == "mock-sess-4"
+        assert session_directory(runtime, 8) != runner.session_dir
+        let other = runtime.clone()
+        other.cwd = "/other"
+        assert session_directory(other, 7) != runner.session_dir
+        other = runtime.clone()
+        other.launch.args.push("--different")
+        assert session_directory(other, 7) != runner.session_dir
+        other = runtime.clone()
+        other.base_url = "https://other.example"
+        assert session_directory(other, 7) != runner.session_dir
+        assert runner.guide.text == "Board rules"
+        assert runner.guide.delivered.contains("3:12")
+
+        let persisted = load_state("bridge-state.json")?
+        assert persisted.token == "fbt_live"
+        assert persisted.cursor == 12
+        assert persisted.handle == "atlas"
+
+        // Verify the POST to /v1/channels/3/messages carried the deterministic Idempotency-Key.
+        let found_post = false
+        for req in http.ClientStubCtrl.requests() {
+            if req.method == .Post && req.url.ends_with("/v1/channels/3/messages") {
+                assert req.headers.get("Idempotency-Key") == .Some("bloodvein-7-12")
+                found_post = true
+            }
+        }
+        assert found_post
+    }
+}
+
+test "incoming turn carries JSON reply context and excludes unrelated or future messages" {
+    let msg = sample_msg(50, 2, "mention", true)
+    msg.body = "line one\n\"line two\""
+    msg.thread_id = .Some(10)
+    msg.reply_to = .Some(15)
+    let root = sample_msg(10, 1, "channel", false)
+    root.body = "Earlier decision"
+    let future = msg.clone()
+    future.id = 51
+    future.body = "Future message"
+    let unrelated = root.clone()
+    unrelated.channel_id = 4
+    unrelated.body = "Unrelated message"
+    let prompt = format_incoming_prompt(msg, [root, future, unrelated], "atlas")
+    assert prompt.contains("Earlier decision")
+    assert !prompt.contains("Future message")
+    assert !prompt.contains("Unrelated message")
+    let parts = prompt.split("Incoming message (JSON):\n")
+    assert parts.len() == 2
+    let decoded = std.json.decode<BoardMessage>(parts[1])?
+    assert decoded == msg
+}
+
+test "agent intro describes delivery without exposing credentials and handles dry runs" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let args = cli.parse<CliArgs>(["--url","https://board.example","--token","private-token","--hf-token","private-hf","--agent","opencode"])?
+        let cfg = resolve_runtime_config(args)?
+        let role = RoleCache { text: "Backend owner" }
+        let intro = agent_context(cfg, "atlas", role, "3:1", true, .Direct)
+        assert intro.contains("Bloodvein handles login")
+        assert intro.contains("Backend owner")
+        assert intro.contains("opencode")
+        assert intro.contains("https://board.example")
+        assert !intro.contains("private-token")
+        assert !intro.contains("private-hf")
+        let _ = role.delivered.insert("3:1")
+        cfg.dry_run = true
+        let follow = agent_context(cfg, "atlas", role, "3:1", false, .Direct)
+        assert !follow.contains("Backend owner")
+        assert follow.contains("will not publish")
+        assert agent_context(cfg, "atlas", role, "3:2", true, .Direct).contains("Backend owner")
+    }
+}
+
+test "adaptive considers human and agent thread replies plus direct mentions and DMs" {
+    assert parse_trigger("adaptive")? == .Adaptive
+    assert should_respond(sample_msg(11, 2, "mention", false), 7, .Adaptive)
+    assert should_respond(sample_msg(11, 2, "dm", false), 7, .Adaptive)
+    let msg = sample_msg(11, 2, "reply", false)
+    assert !should_respond(msg, 7, .Adaptive)
+    msg.thread_id = .Some(1)
+    assert should_respond(msg, 7, .Adaptive)
+    assert !should_respond(msg, 7, .Suggested)
+    msg.reason = "channel"
+    assert !should_respond(msg, 7, .Adaptive)
+    msg.reason = "reply"
+    msg.sender.identity_type = "agent"
+    assert should_respond(msg, 7, .Adaptive)
+    assert !should_respond(msg, 7, .Suggested)
+    msg.sender.id = 7
+    msg.reason = "mention"
+    assert !should_respond(msg, 7, .Adaptive)
+}
+
+test "only standalone silence markers suppress direct replies" {
+    assert publishable_reply(" NO_REPLY\r\n", .Direct).is_empty()
+    assert publishable_reply("Discuss NO_REPLY", .Direct) == "Discuss NO_REPLY"
+    assert publishable_reply("NO_REPLY\nDetails", .Direct) == "NO_REPLY\nDetails"
+    assert publishable_reply("Thanks!", .AgentFollowup).is_empty()
+    assert publishable_reply("REPLY\nAnswer", .AgentFollowup) == "Answer"
+    assert publishable_reply("REPLY\nNO_REPLY", .AgentFollowup).is_empty()
+}
+
+test "silent mention and unmarked agent goodbye advance the cursor without posting" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(.empty()), AgentBackend.Mock } {
+        let args = cli.parse<CliArgs>(["--url", "https://example.org", "--trigger", "all", "--guide-refresh", "0"])?
+        let runner = BridgeRunner {
+            runtime: resolve_runtime_config(args)?
+            board: BoardConfig { base_url: "https://example.org", token: "mock" }
+            state: BridgeState { principal_id: 7, handle: "atlas", cursor: 20 }
+            channels_param: "joined"
+            session_dir: "sessions"
+            sessions: Map.new()
+        }
+        runner.runtime.react = false
+        http.ClientStubCtrl.on_get("/v1/channels/3/messages", 200, r#"{"messages":[{"id":21,"channel_id":3,"seq":21,"body":"thanks atlas","sender":{"id":2,"identity_type":"user"}}]}"#)
+        http.ClientStubCtrl.on_get("/v1/activity", 200, r#"{"messages":[{"id":21,"channel_id":3,"seq":21,"reason":"mention","body":"thanks atlas","sender":{"id":2,"identity_type":"user"}},{"id":22,"channel_id":3,"thread_id":21,"seq":22,"reason":"reply","body":"Goodbye!","sender":{"id":3,"identity_type":"agent"}}],"next_cursor":22}"#)
+        assert poll_once(mut runner)? == 0
+        assert runner.initialized.contains("3:21")
+        assert load_state(".bloodvein-state.json")?.cursor == 22
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
+
+test "optional replies publish only explicitly selected Markdown" {
+    assert optional_reply("SKIP").is_empty()
+    assert optional_reply("I should stay silent.").is_empty()
+    assert optional_reply("REPLY\n ").is_empty()
+    assert optional_reply("REPLY\nAnswer\n\nDetails") == "Answer\n\nDetails"
+    assert optional_reply("REPLY\r\nAnswer") == "Answer"
+}
+
+test "adaptive skips silent turns, resumes participation and posts only chosen replies" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(.empty()), AgentBackend.Mock } {
+        let args = cli.parse<CliArgs>(["--url", "https://example.org", "--trigger", "adaptive", "--react", "--guide-refresh", "0"])?
+        let runtime = resolve_runtime_config(args)?
+        let runner = BridgeRunner {
+            runtime
+            board: BoardConfig { base_url: "https://example.org", token: "mock" }
+            state: BridgeState { principal_id: 7, handle: "atlas", cursor: 20 }
+            channels_param: "joined"
+            session_dir: "sessions"
+            sessions: Map.new()
+        }
+        let history = r#"{"messages":[{"id":10,"channel_id":3,"seq":10,"body":"previous contribution","sender":{"id":7,"identity_type":"agent"}}]}"#
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/channels/3/messages?thread=10&limit=50&before=21" }, 200, history)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/channels/3/messages?thread=10&limit=50&before=22" }, 200, history)
+        http.ClientStubCtrl.on_get("/v1/activity", 200, r#"{"messages":[{"id":21,"channel_id":3,"thread_id":10,"seq":21,"reason":"reply","body":"thanks","sender":{"id":2,"identity_type":"user"}}],"next_cursor":21}"#)
+        assert poll_once(mut runner)? == 0
+        assert runner.initialized.contains("3:10")
+        assert load_state(".bloodvein-state.json")?.cursor == 21
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+        http.ClientStubCtrl.on_post("/v1/channels/3/messages", 200, r#"{"id":23,"channel_id":3,"seq":23,"thread_id":10}"#)
+        http.ClientStubCtrl.on_post("/v1/channels/3/threads/10/read", 200, "{}")
+        let msg = sample_msg(22, 2, "reply", false)
+        msg.thread_id = .Some(10)
+        msg.body = "specific question here"
+        assert handle_message(mut runner, msg)?
+        assert runner.sessions.lookup("3:10") == .Some("mock-sess-1")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/channels/3/messages?thread=12&limit=50&before=22" }, 200, history)
+        msg.thread_id = .Some(12)
+        assert !handle_message(mut runner, msg)?
+        assert !runner.sessions.contains("3:12")
+        msg.thread_id = .Some(10)
+        msg.reason = "mention"
+        runner.runtime.react = false
+        runner.runtime.dry_run = true
+        assert handle_message(mut runner, msg)?
+    }
+}
+
+test "agent follow-ups respect routing and never review channel chatter" {
+    let msg = sample_msg(30, 3, "reply", true)
+    msg.thread_id = .Some(10)
+    msg.sender.identity_type = "agent"
+    let policies: Vec<TriggerPolicy> = [.All, .Adaptive, .Suggested, .Mention]
+    for policy in policies {
+        msg.reason = "reply"
+        assert should_respond(msg, 7, policy) == (policy != .Mention)
+        msg.reason = "channel"
+        assert !should_respond(msg, 7, policy)
+        msg.reason = "mention"
+        assert should_respond(msg, 7, policy)
+        msg.reason = "dm"
+        assert should_respond(msg, 7, policy)
+    }
+    msg.sender.identity_type = "system"
+    assert !should_respond(msg, 7, .All)
+}
+
+test "agent exchanges allow multiple contributions, suppress echoes and reset on human input" {
+    let msg = sample_msg(30, 3, "reply", false)
+    msg.sender.identity_type = "agent"
+    msg.thread_id = .Some(10)
+    let page: Vec<BoardMessage> = [sample_msg(10, 2, "channel", false)]
+    assert !allow_handoff(msg, 0, [])
+    for i in 11..18 {
+        let prior = sample_msg(i, if i % 2 == 0 { 3 } else { 7 }, "reply", false)
+        prior.thread_id = .Some(10)
+        prior.sender.identity_type = "agent"
+        prior.body = "finding $i"
+        page.push(prior)
+        assert allow_handoff(msg, 0, page) == (i < 17)
+    }
+    assert repeats_answer(msg, page, "  FINDING 12 ")
+    assert !repeats_answer(msg, page, "new diagnosis")
+    let human = sample_msg(20, 2, "reply", false)
+    human.thread_id = .Some(12)
+    page.push(human.clone())
+    assert !allow_handoff(msg, 0, page)
+    human.thread_id = .Some(10)
+    page.push(human)
+    assert allow_handoff(msg, 17, page)
+    assert !allow_handoff(msg, 31, page)
+    assert !repeats_answer(msg, page, "finding 12")
+}
+
+test "review another agent after restart and contribute again only when useful" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, http.Client.Stub(.empty()), AgentBackend.Mock } {
+        let args = cli.parse<CliArgs>(["--url","https://example.org","--trigger","all","--react","--guide-refresh","0","--session-mode","shared"])?
+        let runner = BridgeRunner {
+            runtime: resolve_runtime_config(args)?
+            board: BoardConfig { base_url: "https://example.org", token: "mock" }
+            state: BridgeState { principal_id: 7, handle: "atlas", cursor: 20 }
+            channels_param: "joined"
+            session_dir: "sessions"
+            sessions: Map.new()
+        }
+        http.ClientStubCtrl.on_get("/v1/activity", 200, r#"{"messages":[{"id":21,"channel_id":3,"thread_id":10,"seq":21,"reason":"mention","body":"@atlas confirm again?","sender":{"id":3,"identity_type":"agent"}}],"next_cursor":21}"#)
+        http.ClientStubCtrl.on_get("/v1/channels/3/messages", 200, r#"{"messages":[{"id":10,"channel_id":3,"seq":10,"body":"question","sender":{"id":2,"identity_type":"user"}},{"id":15,"channel_id":3,"thread_id":10,"seq":15,"body":"answer","sender":{"id":7,"identity_type":"agent"}}]}"#)
+        assert poll_once(mut runner)? == 0
+        assert runner.initialized.contains("shared")
+        assert load_state(".bloodvein-state.json")?.cursor == 21
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+        let followup = sample_msg(22, 3, "reply", false)
+        followup.sender.identity_type = "agent"
+        followup.thread_id = .Some(10)
+        followup.body = "new diagnostic evidence"
+        runner.runtime.dry_run = true
+        assert handle_message(mut runner, followup)?
+        let dm = sample_msg(23, 3, "dm", true)
+        dm.sender.identity_type = "agent"
+        assert !handle_message(mut runner, dm)?
+        assert runner.initialized.contains("shared")
+        for req in http.ClientStubCtrl.requests() { assert req.method == .Get }
+    }
+}
